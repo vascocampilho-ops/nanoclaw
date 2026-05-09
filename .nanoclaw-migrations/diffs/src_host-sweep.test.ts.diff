@@ -1,0 +1,60 @@
+diff --git a/src/host-sweep.test.ts b/src/host-sweep.test.ts
+index eefcc8a..b29bd2d 100644
+--- a/src/host-sweep.test.ts
++++ b/src/host-sweep.test.ts
+@@ -5,7 +5,14 @@
+  */
+ import { describe, expect, it } from 'vitest';
+ 
+-import { ABSOLUTE_CEILING_MS, CLAIM_STUCK_MS, decideStuckAction } from './host-sweep.js';
++import {
++  ABSOLUTE_CEILING_MS,
++  BACKOFF_BASE_MS,
++  CLAIM_STUCK_MS,
++  MAX_TRIES,
++  decideRetryAction,
++  decideStuckAction,
++} from './host-sweep.js';
+ 
+ const BASE = Date.parse('2026-04-20T12:00:00.000Z');
+ 
+@@ -144,3 +151,39 @@ describe('decideStuckAction', () => {
+     expect(res.action).toBe('ok');
+   });
+ });
++
++describe('decideRetryAction', () => {
++  it('retries with exponential backoff while tries < MAX_TRIES (claim-stuck)', () => {
++    const res = decideRetryAction({ reason: 'claim-stuck', tries: 0 });
++    expect(res).toEqual({ kind: 'retry', backoffMs: BACKOFF_BASE_MS });
++
++    const res4 = decideRetryAction({ reason: 'claim-stuck', tries: 4 });
++    expect(res4).toEqual({ kind: 'retry', backoffMs: BACKOFF_BASE_MS * 16 });
++  });
++
++  it('fails the message at MAX_TRIES when reason is claim-stuck (genuinely message-related)', () => {
++    const res = decideRetryAction({ reason: 'claim-stuck', tries: MAX_TRIES });
++    expect(res).toEqual({ kind: 'fail' });
++  });
++
++  it('keeps retrying past MAX_TRIES when reason is absolute-ceiling (infrastructure, not the message)', () => {
++    // The message did nothing wrong — the container kept getting killed by the
++    // 30-min idle ceiling. Marking the message as failed loses real work.
++    const res = decideRetryAction({ reason: 'absolute-ceiling', tries: MAX_TRIES + 5 });
++    expect(res.kind).toBe('retry');
++  });
++
++  it('keeps retrying past MAX_TRIES when reason is container not running (infrastructure)', () => {
++    const res = decideRetryAction({ reason: 'container not running', tries: MAX_TRIES + 5 });
++    expect(res.kind).toBe('retry');
++  });
++
++  it('caps backoff for infra failures so retries do not stretch to absurd intervals', () => {
++    // Without a cap, tries=20 would yield 5s * 2^20 ≈ 60 days. Cap at MAX_TRIES-1
++    // so backoff plateaus at the same value as the final pre-fail retry would
++    // have used (~80s with current constants).
++    const cappedBackoff = BACKOFF_BASE_MS * Math.pow(2, MAX_TRIES - 1);
++    const res = decideRetryAction({ reason: 'absolute-ceiling', tries: 100 });
++    expect(res).toEqual({ kind: 'retry', backoffMs: cappedBackoff });
++  });
++});

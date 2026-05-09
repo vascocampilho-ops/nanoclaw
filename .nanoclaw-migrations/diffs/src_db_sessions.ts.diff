@@ -1,0 +1,32 @@
+diff --git a/src/db/sessions.ts b/src/db/sessions.ts
+index bdca8a6..8af4caa 100644
+--- a/src/db/sessions.ts
++++ b/src/db/sessions.ts
+@@ -182,7 +182,8 @@ export function getPendingApprovalsByAction(action: string): PendingApproval[] {
+ /**
+  * Resolve ask_question render metadata (title + normalized options) for any
+  * card, regardless of whether it was persisted as a pending_question (generic
+- * ask_user_question) or a pending_approval (self-mod / OneCLI credential).
++ * ask_user_question), a pending_approval (self-mod / OneCLI credential), or a
++ * pending_channel_approval (unknown-channel registration picker).
+  */
+ export function getAskQuestionRender(
+   id: string,
+@@ -192,6 +193,15 @@ export function getAskQuestionRender(
+   const a = getDb().prepare('SELECT title, options_json FROM pending_approvals WHERE approval_id = ?').get(id) as
+     | { title: string; options_json: string }
+     | undefined;
+-  if (!a || !a.title) return undefined;
+-  return { title: a.title, options: JSON.parse(a.options_json) };
++  if (a?.title) return { title: a.title, options: JSON.parse(a.options_json) };
++  // Channel-approval cards use questionId = messaging_group_id and store
++  // their options in pending_channel_approvals.options_json. Without this
++  // lookup the bridge falls back to title='❓ Question' and passes the raw
++  // numeric button index as the selected value, which the response handler
++  // doesn't recognise and silently discards.
++  const c = getDb()
++    .prepare('SELECT title, options_json FROM pending_channel_approvals WHERE messaging_group_id = ?')
++    .get(id) as { title: string; options_json: string } | undefined;
++  if (c?.title) return { title: c.title, options: JSON.parse(c.options_json) };
++  return undefined;
+ }

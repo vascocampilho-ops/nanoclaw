@@ -1,0 +1,222 @@
+diff --git a/src/modules/permissions/channel-approval.ts b/src/modules/permissions/channel-approval.ts
+index caef815..733b229 100644
+--- a/src/modules/permissions/channel-approval.ts
++++ b/src/modules/permissions/channel-approval.ts
+@@ -5,27 +5,28 @@
+  * addressed to the bot (SDK-confirmed mention or DM), it calls
+  * `requestChannelApproval` instead of silently dropping. The flow:
+  *
+- *   1. Pick the target agent group we'd wire to (MVP: first by name).
+- *      Multi-agent picker is a follow-up — see ACTION-ITEMS.
+- *   2. Pick an eligible approver (owner / admin) and a reachable DM for
+- *      them, reusing the same primitives the sender-approval flow uses.
+- *   3. Deliver an Approve / Ignore card that names the target agent
+- *      explicitly so the owner knows what they're wiring to.
+- *   4. Record a `pending_channel_approvals` row holding the original event
+- *      so it can be re-routed on approve.
++ *   1. Build a card with one button per existing agent group (label = name,
++ *      value = agent-group-<id>) plus an Ignore button.
++ *   2. Pick an eligible approver via `pickApprover(null)` (global owners
++ *      and admins) and a reachable DM for them.
++ *   3. Record a `pending_channel_approvals` row holding the original event.
++ *      The row's `agent_group_id` column is populated with the first agent
++ *      group as a placeholder; the click value supplies the real target at
++ *      decision time.
+  *
+  * On approve (handler in index.ts):
+- *   - Create `messaging_group_agents` with MVP defaults
+- *     (mention-sticky for groups / pattern='.' for DMs,
+- *      sender_scope='known', ignored_message_policy='accumulate')
++ *   - Parse the click value into the chosen agent group id.
++ *   - Wire with channel-kind defaults (DM→pattern + '.', threaded
++ *     group→mention-sticky), sender_scope='known',
++ *     ignored_message_policy='accumulate'.
+  *   - Add the triggering sender to `agent_group_members` so sender_scope
+- *     doesn't bounce the replayed message into a sender-approval cascade
+- *   - Delete the pending row, replay the original event
++ *     doesn't bounce the replayed message into a sender-approval cascade.
++ *   - Delete the pending row, replay the original event.
+  *
+  * On ignore:
+  *   - Set `messaging_groups.denied_at = now()` so the router stops
+- *     escalating on this channel until an admin explicitly re-wires
+- *   - Delete the pending row
++ *     escalating on this channel until an admin explicitly re-wires.
++ *   - Delete the pending row.
+  *
+  * Dedup: `pending_channel_approvals` PK on messaging_group_id. Second
+  * mention while pending silently dropped.
+@@ -44,11 +45,14 @@ import { log } from '../../log.js';
+ import type { InboundEvent } from '../../channels/adapter.js';
+ import { pickApprovalDelivery, pickApprover } from '../approvals/primitive.js';
+ import { createPendingChannelApproval, hasInFlightChannelApproval } from './db/pending-channel-approvals.js';
++import { hasAdminPrivilege } from './db/user-roles.js';
++import { extractSenderUserId } from './sender-extract.js';
++import { wireChannelToAgent } from './wire-channel.js';
+ 
+-const APPROVAL_OPTIONS: RawOption[] = [
+-  { label: 'Approve', selectedLabel: '✅ Wired', value: 'approve' },
+-  { label: 'Ignore', selectedLabel: '🙅 Ignored', value: 'reject' },
+-];
++const REJECT_OPTION: RawOption = { label: 'Ignore', selectedLabel: '🙅 Ignored', value: 'reject' };
++
++export const REJECT_VALUE = 'reject';
++export const AGENT_GROUP_VALUE_PREFIX = 'agent-group-';
+ 
+ export interface RequestChannelApprovalInput {
+   messagingGroupId: string;
+@@ -58,17 +62,11 @@ export interface RequestChannelApprovalInput {
+ export async function requestChannelApproval(input: RequestChannelApprovalInput): Promise<void> {
+   const { messagingGroupId, event } = input;
+ 
+-  // In-flight dedup: don't spam the owner if the same unwired channel
+-  // gets more mentions / DMs while a card is already pending.
+   if (hasInFlightChannelApproval(messagingGroupId)) {
+-    log.debug('Channel registration already in flight — dropping retry', {
+-      messagingGroupId,
+-    });
++    log.debug('Channel registration already in flight — dropping retry', { messagingGroupId });
+     return;
+   }
+ 
+-  // MVP: pick the first agent group by name. Multi-agent systems will get
+-  // a richer card later (user picks the target from a list).
+   const agentGroups = getAllAgentGroups();
+   if (agentGroups.length === 0) {
+     log.warn('Channel registration skipped — no agent groups configured. Run /init-first-agent.', {
+@@ -76,17 +74,35 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
+     });
+     return;
+   }
+-  const target = agentGroups[0];
+ 
+-  // pickApprover takes the target agent group's id — gets scoped admins +
+-  // global admins + owners. For fresh installs with only an owner, the
+-  // owner is returned.
+-  const approvers = pickApprover(target.id);
++  // Fast path: admin sender + single agent group → auto-wire silently.
++  // Covers the "I (the owner) just added the bot to a new chat" common
++  // case — no point making them tap a card to approve their own action when
++  // there's only one possible target.
++  if (agentGroups.length === 1) {
++    const senderUserId = extractSenderUserId(event);
++    if (senderUserId && hasAdminPrivilege(senderUserId, agentGroups[0].id)) {
++      log.info('Channel registration auto-wired (admin sender + single agent group)', {
++        messagingGroupId,
++        agentGroupId: agentGroups[0].id,
++        senderUserId,
++      });
++      await wireChannelToAgent({
++        messagingGroupId,
++        agentGroupId: agentGroups[0].id,
++        event,
++        addedBy: senderUserId,
++        triggeringSenderUserId: senderUserId,
++      });
++      return;
++    }
++  }
++
++  // Approver picking is no longer scoped to a single target — the picker
++  // surfaces all groups, so we ask for global owners/admins.
++  const approvers = pickApprover(null);
+   if (approvers.length === 0) {
+-    log.warn('Channel registration skipped — no owner or admin configured', {
+-      messagingGroupId,
+-      targetAgentGroupId: target.id,
+-    });
++    log.warn('Channel registration skipped — no owner or admin configured', { messagingGroupId });
+     return;
+   }
+ 
+@@ -94,34 +110,48 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
+   const originChannelType = originMg?.channel_type ?? '';
+   const delivery = await pickApprovalDelivery(approvers, originChannelType);
+   if (!delivery) {
+-    log.warn('Channel registration skipped — no DM channel for any approver', {
+-      messagingGroupId,
+-      targetAgentGroupId: target.id,
+-    });
++    log.warn('Channel registration skipped — no DM channel for any approver', { messagingGroupId });
+     return;
+   }
+ 
+   const originName = originMg?.name ?? originMg?.platform_id ?? 'an unfamiliar chat';
+   const isGroup = originMg?.is_group === 1;
+ 
+-  const title = isGroup ? '📣 Bot mentioned in new chat' : '💬 New direct message';
++  const title = '🔌 New channel — wire it?';
+   const question = isGroup
+-    ? `Your agent was mentioned in ${originName} on ${originChannelType}. Wire it to ${target.name} and let it engage?`
+-    : `Someone DM'd your agent on ${originChannelType} (${originName}). Wire it to ${target.name} and let it respond?`;
++    ? `Your agent was mentioned in ${originName} on ${originChannelType}. Wire to which agent?`
++    : `Someone DM'd your agent on ${originChannelType} (${originName}). Wire to which agent?`;
++
++  // Per-agent button + Ignore. Agent groups arrive sorted by name from
++  // getAllAgentGroups so button order is deterministic.
++  const options: RawOption[] = [
++    ...agentGroups.map((g) => ({ label: g.name, value: `${AGENT_GROUP_VALUE_PREFIX}${g.id}` })),
++    REJECT_OPTION,
++  ];
+ 
++  // Keep `agent_group_id` populated with the first group as a placeholder.
++  // Schema is NOT NULL; the click value supplies the real target at decision
++  // time. Click-auth uses the *clicked* group, falling back to this column
++  // only when the clicker chose Ignore.
++  //
++  // title + options_json are stored so getAskQuestionRender can resolve them
++  // when the bridge needs to update the card UI text after a button click.
++  // Without them the bridge falls back to '❓ Question' as the title and
++  // passes the raw numeric index as the selected value — which the response
++  // handler doesn't recognise and silently discards.
+   createPendingChannelApproval({
+     messaging_group_id: messagingGroupId,
+-    agent_group_id: target.id,
++    agent_group_id: agentGroups[0].id,
+     original_message: JSON.stringify(event),
+     approver_user_id: delivery.userId,
+     created_at: new Date().toISOString(),
++    title,
++    options_json: JSON.stringify(normalizeOptions(options)),
+   });
+ 
+   const adapter = getDeliveryAdapter();
+   if (!adapter) {
+-    log.error('Channel registration row created but no delivery adapter is wired', {
+-      messagingGroupId,
+-    });
++    log.error('Channel registration row created but no delivery adapter is wired', { messagingGroupId });
+     return;
+   }
+ 
+@@ -133,27 +163,18 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
+       'chat-sdk',
+       JSON.stringify({
+         type: 'ask_question',
+-        // Use messaging_group_id as the questionId — it's unique per card
+-        // (PK on pending table dedups) and lets the response handler look
+-        // up the pending row directly without another index.
+         questionId: messagingGroupId,
+         title,
+         question,
+-        options: normalizeOptions(APPROVAL_OPTIONS),
++        options: normalizeOptions(options),
+       }),
+     );
+     log.info('Channel registration card delivered', {
+       messagingGroupId,
+-      targetAgentGroupId: target.id,
++      agentCount: agentGroups.length,
+       approver: delivery.userId,
+     });
+   } catch (err) {
+-    log.error('Channel registration card delivery failed', {
+-      messagingGroupId,
+-      err,
+-    });
++    log.error('Channel registration card delivery failed', { messagingGroupId, err });
+   }
+ }
+-
+-export const APPROVE_VALUE = 'approve';
+-export const REJECT_VALUE = 'reject';

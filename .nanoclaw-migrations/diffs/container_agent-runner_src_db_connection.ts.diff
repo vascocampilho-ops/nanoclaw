@@ -1,0 +1,26 @@
+diff --git a/container/agent-runner/src/db/connection.ts b/container/agent-runner/src/db/connection.ts
+index 3f0e73b..a9a4efb 100644
+--- a/container/agent-runner/src/db/connection.ts
++++ b/container/agent-runner/src/db/connection.ts
+@@ -161,7 +161,8 @@ export function initTestSessionDb(): { inbound: Database; outbound: Database } {
+       platform_id    TEXT,
+       channel_type   TEXT,
+       thread_id      TEXT,
+-      content        TEXT NOT NULL
++      content        TEXT NOT NULL,
++      model_override TEXT
+     );
+     CREATE TABLE delivered (
+       message_out_id      TEXT PRIMARY KEY,
+@@ -177,6 +178,11 @@ export function initTestSessionDb(): { inbound: Database; outbound: Database } {
+       platform_id     TEXT,
+       agent_group_id  TEXT
+     );
++    CREATE TABLE session_preferences (
++      key        TEXT PRIMARY KEY,
++      value      TEXT NOT NULL,
++      updated_at TEXT NOT NULL
++    );
+   `);
+ 
+   _outbound = new Database(':memory:');

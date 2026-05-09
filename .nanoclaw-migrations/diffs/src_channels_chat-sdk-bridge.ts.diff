@@ -1,0 +1,103 @@
+diff --git a/src/channels/chat-sdk-bridge.ts b/src/channels/chat-sdk-bridge.ts
+index 5c120e0..aeb6cac 100644
+--- a/src/channels/chat-sdk-bridge.ts
++++ b/src/channels/chat-sdk-bridge.ts
+@@ -22,6 +22,7 @@ import { registerWebhookAdapter } from '../webhook-server.js';
+ import { getAskQuestionRender } from '../db/sessions.js';
+ import { normalizeOptions, type NormalizedOption } from './ask-question.js';
+ import type { ChannelAdapter, ChannelSetup, InboundMessage } from './adapter.js';
++import { transcribeAudioBuffer } from './groq-transcribe.js';
+ 
+ /** Adapter with optional gateway support (e.g., Discord). */
+ interface GatewayAdapter extends Adapter {
+@@ -122,6 +123,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
+           width: (att as unknown as Record<string, unknown>).width,
+           height: (att as unknown as Record<string, unknown>).height,
+         };
++        const url = (att as unknown as Record<string, unknown>).url as string | undefined;
+         if (att.fetchData) {
+           try {
+             const buffer = await att.fetchData();
+@@ -129,10 +131,47 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
+           } catch (err) {
+             log.warn('Failed to download attachment', { type: att.type, err });
+           }
++        } else if (url) {
++          // Discord (and similar) expose a public CDN URL instead of
++          // fetchData(). Fetch directly so transcription / inline data
++          // path still works.
++          try {
++            const res = await fetch(url);
++            if (res.ok) {
++              const buffer = Buffer.from(await res.arrayBuffer());
++              entry.data = buffer.toString('base64');
++            } else {
++              log.warn('Attachment URL fetch failed', { type: att.type, status: res.status });
++            }
++          } catch (err) {
++            log.warn('Failed to download attachment via URL', { type: att.type, err });
++          }
+         }
+         enriched.push(entry);
+       }
+       serialized.attachments = enriched;
++
++      // Voice transcription. Opt-in via GROQ_API_KEY — if unset, audio
++      // attachments pass through unchanged. Transcript is prepended to
++      // the text field as `[Voice: ...]` so the agent sees it inline.
++      // First audio attachment wins (multi-voice batches are rare and
++      // the text can fold them in if they do arrive).
++      const groqKey = process.env.GROQ_API_KEY;
++      if (groqKey) {
++        const audio = enriched.find((e) => typeof e.mimeType === 'string' && e.mimeType.startsWith('audio/') && e.data);
++        if (audio) {
++          try {
++            const buffer = Buffer.from(audio.data as string, 'base64');
++            const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
++            const transcript = await transcribeAudioBuffer(arrayBuffer, groqKey, audio.mimeType as string);
++            const existing = typeof serialized.text === 'string' ? serialized.text.trim() : '';
++            serialized.text = existing ? `[Voice: ${transcript}]\n${existing}` : `[Voice: ${transcript}]`;
++            log.info('Transcribed voice attachment', { length: transcript.length, mimeType: audio.mimeType });
++          } catch (err) {
++            log.warn('Voice transcription failed — passing attachment through untranscribed', { err });
++          }
++        }
++      }
+     }
+ 
+     // Extract reply context via platform-specific hook
+@@ -240,14 +279,18 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
+         const parts = event.actionId.split(':');
+         if (parts.length < 3) return;
+         const questionId = parts[1];
+-        const selectedOption = event.value || '';
++        const rawSelection = event.value || parts[2] || '';
+         const userId = event.user?.userId || '';
+ 
+         // Resolve render metadata BEFORE dispatching onAction (which deletes the row).
+         const render = getAskQuestionRender(questionId);
+         const title = render?.title ?? '❓ Question';
+-        const matched = render?.options.find((o) => o.value === selectedOption);
+-        const selectedLabel = matched?.selectedLabel ?? selectedOption ?? '(clicked)';
++        // Button IDs use numeric indices (new format) or raw values (legacy).
++        // parseInt handles both: NaN for value strings falls back to find-by-value.
++        const idx = parseInt(rawSelection, 10);
++        const matched = !isNaN(idx) ? render?.options[idx] : render?.options.find((o) => o.value === rawSelection);
++        const selectedOption = matched?.value ?? rawSelection;
++        const selectedLabel = matched?.selectedLabel ?? rawSelection ?? '(clicked)';
+ 
+         // Update the card to show the selected answer and remove buttons
+         try {
+@@ -348,9 +391,9 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
+           children: [
+             CardText(question),
+             Actions(
+-              options.map((opt) =>
+-                Button({ id: `ncq:${questionId}:${opt.value}`, label: opt.label, value: opt.value }),
+-              ),
++              // Use numeric indices in button IDs so Telegram's 64-byte callback
++              // limit is never exceeded regardless of option label length.
++              options.map((opt, i) => Button({ id: `ncq:${questionId}:${i}`, label: opt.label, value: String(i) })),
+             ),
+           ],
+         });

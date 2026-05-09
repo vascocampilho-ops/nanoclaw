@@ -1,0 +1,19 @@
+diff --git a/container/agent-runner/src/index.ts b/container/agent-runner/src/index.ts
+index 236be4c..0e470f8 100644
+--- a/container/agent-runner/src/index.ts
++++ b/container/agent-runner/src/index.ts
+@@ -91,8 +91,14 @@ async function main(): Promise<void> {
+     mcpServers,
+     env: { ...process.env },
+     additionalDirectories: additionalDirectories.length > 0 ? additionalDirectories : undefined,
++    model: config.model,
++    compactWindow: config.compactWindow,
+   });
+ 
++  if (config.model) {
++    log(`Model override: ${config.model}`);
++  }
++
+   await runPollLoop({
+     provider,
+     cwd: CWD,

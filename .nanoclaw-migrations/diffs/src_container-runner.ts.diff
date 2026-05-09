@@ -1,0 +1,93 @@
+diff --git a/src/container-runner.ts b/src/container-runner.ts
+index 8291d42..ff3212d 100644
+--- a/src/container-runner.ts
++++ b/src/container-runner.ts
+@@ -5,11 +5,13 @@
+  */
+ import { ChildProcess, execSync, spawn } from 'child_process';
+ import fs from 'fs';
++import os from 'os';
+ import path from 'path';
+ 
+ import { OneCLI } from '@onecli-sh/sdk';
+ 
+ import { CONTAINER_IMAGE, DATA_DIR, GROUPS_DIR, ONECLI_API_KEY, ONECLI_URL, TIMEZONE } from './config.js';
++import { readEnvFile } from './env.js';
+ import { readContainerConfig, writeContainerConfig } from './container-config.js';
+ import { CONTAINER_RUNTIME_BIN, hostGatewayArgs, readonlyMountArgs, stopContainer } from './container-runtime.js';
+ import { composeGroupClaudeMd } from './claude-md-compose.js';
+@@ -27,7 +29,13 @@ import {
+   type ProviderContainerContribution,
+   type VolumeMount,
+ } from './providers/provider-container-registry.js';
+-import { markContainerRunning, markContainerStopped, sessionDir, writeSessionRouting } from './session-manager.js';
++import {
++  freshenHeartbeat,
++  markContainerRunning,
++  markContainerStopped,
++  sessionDir,
++  writeSessionRouting,
++} from './session-manager.js';
+ import type { AgentGroup, Session } from './types.js';
+ 
+ const onecli = new OneCLI({ url: ONECLI_URL, apiKey: ONECLI_API_KEY });
+@@ -127,6 +135,13 @@ async function spawnContainer(session: Session): Promise<void> {
+   activeContainers.set(session.id, { process: container, containerName });
+   markContainerRunning(session.id);
+ 
++  // Reset the heartbeat mtime synchronously, before any host-sweep tick can
++  // observe this container as alive. If the previous container's heartbeat
++  // is still on disk with a >30 min mtime, host-sweep's absolute-ceiling
++  // check would kill this fresh spawn before it emits its first SDK event.
++  // See host-sweep.ts decideStuckAction.
++  freshenHeartbeat(agentGroup.id, session.id);
++
+   // Log stderr
+   container.stderr?.on('data', (data) => {
+     for (const line of data.toString().trim().split('\n')) {
+@@ -258,6 +273,27 @@ function buildMounts(
+   // skill symlinks)
+   mounts.push({ hostPath: claudeDir, containerPath: '/home/node/.claude', readonly: false });
+ 
++  // Host git credentials — RO so every agent can clone/push to repos the
++  // host's git creds reach. Bind mount means token rotations on the host
++  // are picked up on next spawn. Gated on existence so installs without
++  // git creds still spawn cleanly. Per-group scoping (fine-grained PATs +
++  // profile selection in container.json) is a planned follow-up.
++  //
++  // The overlay at .gitconfig wraps credential.helper to no-op writes —
++  // without it, every successful auth prints "fatal: unable to write
++  // credential store" because .git-credentials is RO-mounted.
++  const homeDir = os.homedir();
++  const hostGitConfig = path.join(homeDir, '.gitconfig');
++  const hostGitCredentials = path.join(homeDir, '.git-credentials');
++  const gitconfigOverlay = path.join(projectRoot, 'container', 'gitconfig-overlay');
++  if (fs.existsSync(hostGitCredentials) && fs.existsSync(gitconfigOverlay)) {
++    mounts.push({ hostPath: gitconfigOverlay, containerPath: '/home/node/.gitconfig', readonly: true });
++    mounts.push({ hostPath: hostGitCredentials, containerPath: '/home/node/.git-credentials', readonly: true });
++    if (fs.existsSync(hostGitConfig)) {
++      mounts.push({ hostPath: hostGitConfig, containerPath: '/home/node/.gitconfig.host', readonly: true });
++    }
++  }
++
+   // Shared agent-runner source — read-only, same code for all groups.
+   const agentRunnerSrc = path.join(projectRoot, 'container', 'agent-runner', 'src');
+   mounts.push({ hostPath: agentRunnerSrc, containerPath: '/app/src', readonly: true });
+@@ -410,6 +446,17 @@ async function buildContainerArgs(
+     log.warn('OneCLI gateway error — container will have no credentials', { containerName, err });
+   }
+ 
++  // Claude Code CLI auth: OneCLI sets ANTHROPIC_API_KEY=placeholder which the
++  // CLI interprets as an API key (x-api-key header, no oauth beta header).
++  // Anthropic's endpoint rejects that path for OAuth tokens. Pass the host's
++  // OAuth token directly via CLAUDE_CODE_OAUTH_TOKEN and unset the placeholder
++  // API key so the CLI picks the OAuth flow (Authorization: Bearer + beta).
++  const hostEnv = readEnvFile(['CLAUDE_CODE_OAUTH_TOKEN']);
++  if (hostEnv.CLAUDE_CODE_OAUTH_TOKEN) {
++    args.push('-e', `CLAUDE_CODE_OAUTH_TOKEN=${hostEnv.CLAUDE_CODE_OAUTH_TOKEN}`);
++    args.push('-e', 'ANTHROPIC_API_KEY=');
++  }
++
+   // Host gateway
+   args.push(...hostGatewayArgs());
+ 

@@ -1,0 +1,130 @@
+diff --git a/src/modules/permissions/channel-approval.test.ts b/src/modules/permissions/channel-approval.test.ts
+index da992d2..4c2b245 100644
+--- a/src/modules/permissions/channel-approval.test.ts
++++ b/src/modules/permissions/channel-approval.test.ts
+@@ -154,7 +154,7 @@ describe('unknown-channel registration flow', () => {
+     const payload = JSON.parse(content as string);
+     expect(payload.type).toBe('ask_question');
+     // Card names the target agent so the owner knows what they're wiring to.
+-    expect(payload.question).toContain('Andy');
++    expect(payload.question).toContain('Wire to which agent?');
+ 
+     const { getDb } = await import('../../db/connection.js');
+     const rows = getDb().prepare('SELECT * FROM pending_channel_approvals').all() as Array<{
+@@ -206,7 +206,7 @@ describe('unknown-channel registration flow', () => {
+     for (const handler of getResponseHandlers()) {
+       const claimed = await handler({
+         questionId: pending.messaging_group_id,
+-        value: 'approve',
++        value: 'agent-group-ag-1',
+         userId: 'owner', // raw platform id — handler namespaces it
+         channelType: 'telegram',
+         platformId: 'dm-owner',
+@@ -261,7 +261,7 @@ describe('unknown-channel registration flow', () => {
+     for (const handler of getResponseHandlers()) {
+       const claimed = await handler({
+         questionId: pending.messaging_group_id,
+-        value: 'approve',
++        value: 'agent-group-ag-1',
+         userId: 'owner',
+         channelType: 'telegram',
+         platformId: 'dm-owner',
+@@ -335,7 +335,7 @@ describe('unknown-channel registration flow', () => {
+     for (const handler of getResponseHandlers()) {
+       const claimed = await handler({
+         questionId: pending.messaging_group_id,
+-        value: 'approve',
++        value: 'agent-group-ag-1',
+         userId: 'random-bystander',
+         channelType: 'telegram',
+         platformId: 'dm-random',
+@@ -355,6 +355,89 @@ describe('unknown-channel registration flow', () => {
+       .c;
+     expect(stillPending).toBe(1);
+   });
++
++  it('auto-wires when the sender is an admin and exactly one agent group exists', async () => {
++    // Make the triggering sender 'caller' an admin so they qualify for the
++    // fast path. Test setup creates 'telegram:owner' as global owner and
++    // ag-1 as the sole agent group.
++    upsertUser({ id: 'telegram:caller', kind: 'telegram', display_name: 'Caller', created_at: now() });
++    grantRole({
++      user_id: 'telegram:caller',
++      role: 'admin',
++      agent_group_id: null,
++      granted_by: null,
++      granted_at: now(),
++    });
++
++    const { wakeContainer } = await import('../../container-runner.js');
++    (wakeContainer as unknown as ReturnType<typeof vi.fn>).mockClear();
++
++    const { routeInbound } = await import('../../router.js');
++    await routeInbound(groupMention('chat-fast'));
++    await new Promise((r) => setTimeout(r, 10));
++
++    // No card delivered — fast path skipped it.
++    expect(deliverMock).not.toHaveBeenCalled();
++
++    const { getDb } = await import('../../db/connection.js');
++    // No pending row — wiring went straight in.
++    const pendingCount = (getDb().prepare('SELECT COUNT(*) AS c FROM pending_channel_approvals').get() as { c: number })
++      .c;
++    expect(pendingCount).toBe(0);
++
++    // Wiring exists with mention-sticky defaults (groupMention has threadId).
++    const mga = getDb()
++      .prepare('SELECT engage_mode, agent_group_id FROM messaging_group_agents WHERE agent_group_id = ?')
++      .get('ag-1') as { engage_mode: string; agent_group_id: string };
++    expect(mga.engage_mode).toBe('mention-sticky');
++
++    // Replay woke the container.
++    expect(wakeContainer).toHaveBeenCalled();
++  });
++
++  it('still delivers a card when the admin sender exists but multiple agent groups do', async () => {
++    const { createAgentGroup } = await import('../../db/agent-groups.js');
++    createAgentGroup({ id: 'ag-2', name: 'Bea', folder: 'bea', agent_provider: null, created_at: now() });
++
++    upsertUser({ id: 'telegram:caller', kind: 'telegram', display_name: 'Caller', created_at: now() });
++    grantRole({
++      user_id: 'telegram:caller',
++      role: 'admin',
++      agent_group_id: null,
++      granted_by: null,
++      granted_at: now(),
++    });
++
++    const { routeInbound } = await import('../../router.js');
++    await routeInbound(groupMention('chat-multi-admin'));
++    await new Promise((r) => setTimeout(r, 10));
++
++    // Card delivered — multi-agent install means even an admin sender picks
++    // explicitly.
++    expect(deliverMock).toHaveBeenCalledTimes(1);
++    const { getDb } = await import('../../db/connection.js');
++    const pendingCount = (getDb().prepare('SELECT COUNT(*) AS c FROM pending_channel_approvals').get() as { c: number })
++      .c;
++    expect(pendingCount).toBe(1);
++  });
++
++  it('builds one button per agent group plus Ignore', async () => {
++    const { createAgentGroup } = await import('../../db/agent-groups.js');
++    createAgentGroup({ id: 'ag-2', name: 'Bea', folder: 'bea', agent_provider: null, created_at: now() });
++    createAgentGroup({ id: 'ag-3', name: 'Carl', folder: 'carl', agent_provider: null, created_at: now() });
++
++    const { routeInbound } = await import('../../router.js');
++    await routeInbound(groupMention('chat-multi'));
++    await new Promise((r) => setTimeout(r, 10));
++
++    expect(deliverMock).toHaveBeenCalledTimes(1);
++    const payload = JSON.parse(deliverMock.mock.calls[0][4] as string);
++    expect(payload.title).toBe('🔌 New channel — wire it?');
++    const values = (payload.options as Array<{ value: string }>).map((o) => o.value);
++    expect(values).toEqual(['agent-group-ag-1', 'agent-group-ag-2', 'agent-group-ag-3', 'reject']);
++    const labels = (payload.options as Array<{ label: string }>).map((o) => o.label);
++    expect(labels).toEqual(['Andy', 'Bea', 'Carl', 'Ignore']);
++  });
+ });
+ 
+ describe('no-owner / no-agent failure modes', () => {

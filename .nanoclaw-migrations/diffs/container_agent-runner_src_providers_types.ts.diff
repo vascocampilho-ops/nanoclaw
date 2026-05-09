@@ -1,0 +1,37 @@
+diff --git a/container/agent-runner/src/providers/types.ts b/container/agent-runner/src/providers/types.ts
+index 55ab919..24f88fc 100644
+--- a/container/agent-runner/src/providers/types.ts
++++ b/container/agent-runner/src/providers/types.ts
+@@ -25,6 +25,18 @@ export interface ProviderOptions {
+   mcpServers?: Record<string, McpServerConfig>;
+   env?: Record<string, string | undefined>;
+   additionalDirectories?: string[];
++  /**
++   * Model identifier (e.g. "claude-opus-4-7"). Interpreted by the provider;
++   * providers that don't honor a per-query model should ignore it.
++   */
++  model?: string;
++  /**
++   * Optional override for the auto-compact threshold (input tokens). When
++   * unset, the provider derives a sensible default from the model — Opus
++   * gets a much higher window than Sonnet/Haiku because Opus has a 1M
++   * context window. Providers that don't auto-compact may ignore this.
++   */
++  compactWindow?: number;
+ }
+ 
+ export interface QueryInput {
+@@ -47,6 +59,13 @@ export interface QueryInput {
+   systemContext?: {
+     instructions?: string;
+   };
++
++  /**
++   * Per-query model override. Takes precedence over the provider's default
++   * (set via `ProviderOptions.model`). Used by host-side or container-side
++   * routing layers (e.g. hashtag parsing, complexity escalation).
++   */
++  modelOverride?: string;
+ }
+ 
+ export interface McpServerConfig {

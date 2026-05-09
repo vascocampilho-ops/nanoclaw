@@ -1,0 +1,63 @@
+diff --git a/src/index.ts b/src/index.ts
+index d3de4d9..70921fe 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -7,9 +7,11 @@
+ import path from 'path';
+ 
+ import { DATA_DIR } from './config.js';
++import { readEnvFile } from './env.js';
+ import { migrateGroupsToClaudeLocal } from './claude-md-compose.js';
+ import { initDb } from './db/connection.js';
+ import { runMigrations } from './db/migrations/index.js';
++import { startAdminHost, stopAdminHost } from './modules/admin-host/index.js';
+ import { ensureContainerRuntimeRunning, cleanupOrphans } from './container-runtime.js';
+ import { startActiveDeliveryPoll, startSweepDeliveryPoll, setDeliveryAdapter, stopDeliveryPolls } from './delivery.js';
+ import { startHostSweep, stopHostSweep } from './host-sweep.js';
+@@ -67,11 +69,15 @@ async function main(): Promise<void> {
+   // 1b. One-time filesystem cutover — idempotent, no-op after first run.
+   migrateGroupsToClaudeLocal();
+ 
+-  // 2. Container runtime
++  // 2. Admin host daemon (before containers so the socket is ready)
++  await startAdminHost();
++  log.info('Admin host daemon started');
++
++  // 3. Container runtime
+   ensureContainerRuntimeRunning();
+   cleanupOrphans();
+ 
+-  // 3. Channel adapters
++  // 4. Channel adapters
+   await initChannelAdapters((adapter: ChannelAdapter): ChannelSetup => {
+     return {
+       onInbound(platformId, threadId, message) {
+@@ -158,6 +164,20 @@ async function main(): Promise<void> {
+   startHostSweep();
+   log.info('Host sweep started');
+ 
++  // 7. Dashboard (optional)
++  const dashboardEnv = readEnvFile(['DASHBOARD_SECRET', 'DASHBOARD_PORT']);
++  const dashboardSecret = process.env.DASHBOARD_SECRET || dashboardEnv.DASHBOARD_SECRET;
++  const dashboardPort = parseInt(process.env.DASHBOARD_PORT || dashboardEnv.DASHBOARD_PORT || '3100', 10);
++  if (dashboardSecret) {
++    const { startDashboard } = await import('@nanoco/nanoclaw-dashboard');
++    const { startDashboardPusher } = await import('./dashboard-pusher.js');
++    startDashboard({ port: dashboardPort, secret: dashboardSecret });
++    startDashboardPusher({ port: dashboardPort, secret: dashboardSecret, intervalMs: 60000 });
++    log.info('Dashboard started', { port: dashboardPort });
++  } else {
++    log.info('Dashboard disabled (no DASHBOARD_SECRET)');
++  }
++
+   log.info('NanoClaw running');
+ }
+ 
+@@ -173,6 +193,7 @@ async function shutdown(signal: string): Promise<void> {
+   }
+   stopDeliveryPolls();
+   stopHostSweep();
++  await stopAdminHost();
+   await teardownChannelAdapters();
+   process.exit(0);
+ }

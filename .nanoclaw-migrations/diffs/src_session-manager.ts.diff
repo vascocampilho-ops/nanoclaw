@@ -1,0 +1,112 @@
+diff --git a/src/session-manager.ts b/src/session-manager.ts
+index 38eaa0d..49700a6 100644
+--- a/src/session-manager.ts
++++ b/src/session-manager.ts
+@@ -14,6 +14,7 @@ import type Database from 'better-sqlite3';
+ import fs from 'fs';
+ import path from 'path';
+ 
++import { isSafeAttachmentName } from './attachment-safety.js';
+ import type { OutboundFile } from './channels/adapter.js';
+ import { DATA_DIR } from './config.js';
+ import { getMessagingGroup } from './db/messaging-groups.js';
+@@ -32,6 +33,7 @@ import {
+   upsertSessionRouting,
+   insertMessage,
+   migrateMessagesInTable,
++  migrateSessionPreferencesTable,
+ } from './db/session-db.js';
+ import { log } from './log.js';
+ import type { Session } from './types.js';
+@@ -61,6 +63,33 @@ export function heartbeatPath(agentGroupId: string, sessionId: string): string {
+   return path.join(sessionDir(agentGroupId, sessionId), '.heartbeat');
+ }
+ 
++/**
++ * Touch the heartbeat file mtime to "now". Called by the host when it
++ * registers a freshly-spawned container as alive. Without this, a stale
++ * heartbeat left on disk by a previous container's last activity (e.g. an
++ * overnight cron wake after >30 min of idle) trips host-sweep's
++ * absolute-ceiling kill within seconds of spawn — before the new container
++ * has had a chance to emit its first SDK event and call touchHeartbeat()
++ * itself. Best-effort: silently swallows fs errors so a transient permission
++ * or missing-dir issue can't block the spawn path.
++ */
++export function freshenHeartbeat(agentGroupId: string, sessionId: string): void {
++  const p = heartbeatPath(agentGroupId, sessionId);
++  const now = new Date();
++  try {
++    fs.utimesSync(p, now, now);
++    return;
++  } catch {
++    // File doesn't exist yet — fall through to create it.
++  }
++  try {
++    fs.writeFileSync(p, '');
++  } catch {
++    // Directory missing or unwritable; the agent-runner will create the file
++    // on its first touchHeartbeat() call.
++  }
++}
++
+ /**
+  * @deprecated Use inboundDbPath / outboundDbPath instead.
+  * Kept temporarily for test compatibility during migration.
+@@ -203,6 +232,13 @@ export function writeSessionMessage(
+      * a trigger-1 message does arrive.
+      */
+     trigger?: 0 | 1;
++    /**
++     * Per-message Claude model override (e.g. "claude-opus-4-7"). Typically
++     * populated by host-side hashtag routing in router.ts. Stored on the
++     * inbound row; resolved into an effective model per batch by the
++     * container's poll-loop before `provider.query()`.
++     */
++    modelOverride?: string | null;
+   },
+ ): void {
+   // Extract base64 attachment data, save to inbox, replace with file paths
+@@ -221,6 +257,7 @@ export function writeSessionMessage(
+       processAfter: message.processAfter ?? null,
+       recurrence: message.recurrence ?? null,
+       trigger: message.trigger ?? 1,
++      modelOverride: message.modelOverride ?? null,
+     });
+   } finally {
+     db.close();
+@@ -252,11 +289,26 @@ function extractAttachmentFiles(
+   let changed = false;
+   for (const att of attachments) {
+     if (typeof att.data === 'string') {
++      // The name field is attacker-controlled: chat platforms with E2E
++      // attachment encryption (WhatsApp, Matrix) cannot sanitize filename
++      // server-side, and other adapters pass att.name through raw. Without
++      // this guard, `path.join(inboxDir, '../../...')` writes anywhere the
++      // host process has fs permission — see Signal Desktop's Nov 2025
++      // attachment-fileName advisory for the same archetype.
++      const rawName = (att.name as string | undefined) ?? `attachment-${Date.now()}`;
++      const filename = isSafeAttachmentName(rawName) ? rawName : `attachment-${Date.now()}`;
++      if (filename !== rawName) {
++        log.warn('Refused unsafe attachment filename — would escape inbox', {
++          messageId,
++          rawName,
++          replacement: filename,
++        });
++      }
+       const inboxDir = path.join(sessionDir(agentGroupId, sessionId), 'inbox', messageId);
+       fs.mkdirSync(inboxDir, { recursive: true });
+-      const filename = (att.name as string) || `attachment-${Date.now()}`;
+       const filePath = path.join(inboxDir, filename);
+       fs.writeFileSync(filePath, Buffer.from(att.data as string, 'base64'));
++      att.name = filename;
+       att.localPath = `inbox/${messageId}/${filename}`;
+       delete att.data;
+       changed = true;
+@@ -271,6 +323,7 @@ function extractAttachmentFiles(
+ export function openInboundDb(agentGroupId: string, sessionId: string): Database.Database {
+   const db = openInboundDbRaw(inboundDbPath(agentGroupId, sessionId));
+   migrateMessagesInTable(db);
++  migrateSessionPreferencesTable(db);
+   return db;
+ }
+ 

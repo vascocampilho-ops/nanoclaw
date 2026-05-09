@@ -1,0 +1,29 @@
+diff --git a/src/modules/permissions/db/pending-channel-approvals.ts b/src/modules/permissions/db/pending-channel-approvals.ts
+index d3e665a..1c32b20 100644
+--- a/src/modules/permissions/db/pending-channel-approvals.ts
++++ b/src/modules/permissions/db/pending-channel-approvals.ts
+@@ -17,6 +17,10 @@ export interface PendingChannelApproval {
+   original_message: string;
+   approver_user_id: string;
+   created_at: string;
++  /** Card title — stored so getAskQuestionRender can update the card UI after a click. */
++  title: string;
++  /** JSON-serialized NormalizedOption[] — same shape as pending_questions.options_json. */
++  options_json: string;
+ }
+ 
+ export function createPendingChannelApproval(row: PendingChannelApproval): void {
+@@ -24,11 +28,11 @@ export function createPendingChannelApproval(row: PendingChannelApproval): void
+     .prepare(
+       `INSERT INTO pending_channel_approvals (
+          messaging_group_id, agent_group_id, original_message,
+-         approver_user_id, created_at
++         approver_user_id, created_at, title, options_json
+        )
+        VALUES (
+          @messaging_group_id, @agent_group_id, @original_message,
+-         @approver_user_id, @created_at
++         @approver_user_id, @created_at, @title, @options_json
+        )`,
+     )
+     .run(row);

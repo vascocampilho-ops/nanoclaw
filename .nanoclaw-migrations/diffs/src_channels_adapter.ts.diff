@@ -1,0 +1,13 @@
+diff --git a/src/channels/adapter.ts b/src/channels/adapter.ts
+index d8d8f9d..cf9562f 100644
+--- a/src/channels/adapter.ts
++++ b/src/channels/adapter.ts
+@@ -162,7 +162,7 @@ export interface ChannelAdapter {
+ }
+ 
+ /** Factory function that creates a channel adapter (returns null if credentials missing). */
+-export type ChannelAdapterFactory = () => ChannelAdapter | Promise<ChannelAdapter> | null;
++export type ChannelAdapterFactory = () => ChannelAdapter | Promise<ChannelAdapter | null> | null;
+ 
+ /** Registration entry for a channel adapter. */
+ export interface ChannelRegistration {
