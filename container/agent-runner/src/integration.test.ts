@@ -113,20 +113,26 @@ describe('poll loop integration', () => {
     await loopPromise.catch(() => {});
   });
 
-  it('bare text produces no outbound messages (scratchpad only)', async () => {
+  it('bare text falls back to originating channel via single-destination shortcut', async () => {
     insertMessage('m1', { sender: 'Alice', text: 'hello' }, { platformId: 'chan-1', channelType: 'discord' });
 
-    // Agent responds with bare text — no <message to="..."> wrapping
+    // Agent responds with bare text — no <message to="..."> wrapping. The
+    // single-destination shortcut routes the cleaned text back to the
+    // originating channel (discord:chan-1) so the simple one-user-one-channel
+    // case works without the agent learning the wrapping syntax.
     const provider = new MockProvider({}, () => 'I am thinking about this...');
     const controller = new AbortController();
     const loopPromise = runPollLoopWithTimeout(provider, controller.signal, 2000);
 
-    // Wait long enough for the poll loop to process
-    await sleep(1000);
+    await waitFor(() => getUndeliveredMessages().length > 0, 2000);
     controller.abort();
 
     const out = getUndeliveredMessages();
-    expect(out).toHaveLength(0);
+    expect(out).toHaveLength(1);
+    expect(out[0].channel_type).toBe('discord');
+    expect(out[0].platform_id).toBe('chan-1');
+    const content = JSON.parse(out[0].content) as { text: string };
+    expect(content.text).toBe('I am thinking about this...');
 
     await loopPromise.catch(() => {});
   });
