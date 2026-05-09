@@ -23,6 +23,7 @@ import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
 import { getAskQuestionRender } from '../db/sessions.js';
 import { normalizeOptions, type NormalizedOption } from './ask-question.js';
+import { transcribeAudioBuffer } from './groq-transcribe.js';
 import type { ChannelAdapter, ChannelSetup, InboundMessage } from './adapter.js';
 
 /** Adapter with optional gateway support (e.g., Discord). */
@@ -148,6 +149,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           width: (att as unknown as Record<string, unknown>).width,
           height: (att as unknown as Record<string, unknown>).height,
         };
+        const url = (att as unknown as Record<string, unknown>).url as string | undefined;
         if (att.fetchData) {
           try {
             const buffer = await att.fetchData();
@@ -155,10 +157,47 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           } catch (err) {
             log.warn('Failed to download attachment', { type: att.type, err });
           }
+        } else if (url) {
+          // Discord (and similar) expose a public CDN URL instead of
+          // fetchData(). Fetch directly so transcription / inline data
+          // path still works.
+          try {
+            const res = await fetch(url);
+            if (res.ok) {
+              const buffer = Buffer.from(await res.arrayBuffer());
+              entry.data = buffer.toString('base64');
+            } else {
+              log.warn('Attachment URL fetch failed', { type: att.type, status: res.status });
+            }
+          } catch (err) {
+            log.warn('Failed to download attachment via URL', { type: att.type, err });
+          }
         }
         enriched.push(entry);
       }
       serialized.attachments = enriched;
+
+      // Voice transcription. Opt-in via GROQ_API_KEY — if unset, audio
+      // attachments pass through unchanged. Transcript is prepended to
+      // the text field as `[Voice: ...]` so the agent sees it inline.
+      // First audio attachment wins (multi-voice batches are rare and
+      // the text can fold them in if they do arrive).
+      const groqKey = process.env.GROQ_API_KEY;
+      if (groqKey) {
+        const audio = enriched.find((e) => typeof e.mimeType === 'string' && e.mimeType.startsWith('audio/') && e.data);
+        if (audio) {
+          try {
+            const buffer = Buffer.from(audio.data as string, 'base64');
+            const arrayBuffer = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+            const transcript = await transcribeAudioBuffer(arrayBuffer, groqKey, audio.mimeType as string);
+            const existing = typeof serialized.text === 'string' ? serialized.text.trim() : '';
+            serialized.text = existing ? `[Voice: ${transcript}]\n${existing}` : `[Voice: ${transcript}]`;
+            log.info('Transcribed voice attachment', { length: transcript.length, mimeType: audio.mimeType });
+          } catch (err) {
+            log.warn('Voice transcription failed — passing attachment through untranscribed', { err });
+          }
+        }
+      }
     }
 
     // Extract reply context via platform-specific hook

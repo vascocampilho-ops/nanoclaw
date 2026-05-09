@@ -251,13 +251,20 @@ export function validateMount(mount: AdditionalMount): MountValidationResult {
 
   // Expand and resolve the host path
   const expandedPath = expandPath(mount.hostPath);
-  const realPath = getRealPath(expandedPath);
+  let realPath = getRealPath(expandedPath);
 
+  // For runtime-created files (e.g. Unix sockets created after boot), fall
+  // back to the expanded path itself if the file doesn't exist yet — we still
+  // validate against blocked patterns and allowed roots using the raw path.
   if (realPath === null) {
-    return {
-      allowed: false,
-      reason: `Host path does not exist: "${mount.hostPath}" (expanded: "${expandedPath}")`,
-    };
+    const parentReal = getRealPath(path.dirname(expandedPath));
+    if (parentReal === null) {
+      return {
+        allowed: false,
+        reason: `Host path does not exist: "${mount.hostPath}" (expanded: "${expandedPath}")`,
+      };
+    }
+    realPath = path.join(parentReal, path.basename(expandedPath));
   }
 
   // Check against blocked patterns

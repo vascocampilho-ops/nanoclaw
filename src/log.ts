@@ -15,6 +15,15 @@ const FULL_RESET = '\x1b[0m';
 
 const threshold = LEVELS[(process.env.LOG_LEVEL as Level) || 'info'] ?? LEVELS.info;
 
+// PID is captured once at module load — host is single-process so it's
+// constant. Useful when grepping logs alongside container stderr (which
+// is tagged with the agent group folder via container-runner.ts), as it
+// distinguishes host log lines from anything not tagged. Suppressed when
+// LOG_PID=0 so existing log-parsing tooling can opt out without a code
+// change. Restores v1 behaviour (closes the last open ACTION-ITEMS LOW
+// item).
+const PID_TAG = process.env.LOG_PID === '0' ? '' : ` (${process.pid})`;
+
 function formatErr(err: unknown): string {
   if (err instanceof Error) {
     return `{ type: "${err.constructor.name}", message: "${err.message}", stack: ${err.stack} }`;
@@ -43,7 +52,7 @@ function emit(level: Level, msg: string, data?: Record<string, unknown>): void {
   if (LEVELS[level] < threshold) return;
   const tag = `${COLORS[level]}${level.toUpperCase()}${level === 'fatal' ? FULL_RESET : RESET}`;
   const stream = LEVELS[level] >= LEVELS.warn ? process.stderr : process.stdout;
-  stream.write(`[${ts()}] ${tag} ${MSG_COLOR}${msg}${RESET}${data ? formatData(data) : ''}\n`);
+  stream.write(`[${ts()}] ${tag}${PID_TAG} ${MSG_COLOR}${msg}${RESET}${data ? formatData(data) : ''}\n`);
 }
 
 export const log = {

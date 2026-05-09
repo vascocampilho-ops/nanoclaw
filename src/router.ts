@@ -29,14 +29,93 @@ import {
 import { findSessionForAgent } from './db/sessions.js';
 import { startTypingRefresh, stopTypingRefresh } from './modules/typing/index.js';
 import { log } from './log.js';
-import { resolveSession, writeSessionMessage, writeOutboundDirect } from './session-manager.js';
-import { wakeContainer } from './container-runner.js';
+import { extractModelOverride, listModelShortNames, MODEL_PREF_KEY, resolveModelArg } from './model-routing.js';
+import {
+  resolveSession,
+  writeSessionMessage,
+  writeOutboundDirect,
+  openInboundDb,
+  openOutboundDb,
+} from './session-manager.js';
+import { killContainer, wakeContainer } from './container-runner.js';
+import {
+  clearSessionPreference,
+  getProcessingClaims,
+  markMessageFailed,
+  setSessionPreference,
+} from './db/session-db.js';
 import { getSession } from './db/sessions.js';
-import type { AgentGroup, MessagingGroup, MessagingGroupAgent } from './types.js';
+import type { AgentGroup, MessagingGroup, MessagingGroupAgent, Session } from './types.js';
 import type { InboundEvent } from './channels/adapter.js';
 
 function generateId(): string {
   return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function cancelCurrentProcessing(session: Session): boolean {
+  let hadWork = false;
+  let inDb: ReturnType<typeof openInboundDb> | null = null;
+  let outDb: ReturnType<typeof openOutboundDb> | null = null;
+  try {
+    outDb = openOutboundDb(session.agent_group_id, session.id);
+    const claims = getProcessingClaims(outDb);
+    if (claims.length > 0) {
+      hadWork = true;
+      inDb = openInboundDb(session.agent_group_id, session.id);
+      for (const { message_id } of claims) {
+        markMessageFailed(inDb, message_id);
+      }
+    }
+  } catch {
+    // outbound.db may not exist for new sessions
+  } finally {
+    inDb?.close();
+    outDb?.close();
+  }
+  killContainer(session.id, 'user-cancel');
+  return hadWork;
+}
+
+/**
+ * Persist (or clear) the sticky session model preference and return a short
+ * user-facing acknowledgement. Validates the argument; on invalid input
+ * leaves the existing preference untouched and returns a usage hint.
+ */
+function applyModelPreference(session: Session, rawArg: string): string {
+  const result = resolveModelArg(rawArg);
+  if (result.kind === 'invalid') {
+    const valid = [...listModelShortNames(), 'default'].join(' | ');
+    const prefix = result.input === '' ? 'Usage: /model <name>' : `Unknown model "${result.input}"`;
+    return `${prefix} — try: ${valid}`;
+  }
+  const inDb = openInboundDb(session.agent_group_id, session.id);
+  try {
+    if (result.kind === 'set') {
+      setSessionPreference(inDb, MODEL_PREF_KEY, result.model);
+      return `🤖 Model set to ${result.model} for this session`;
+    }
+    clearSessionPreference(inDb, MODEL_PREF_KEY);
+    return '🤖 Model reset to default for this session';
+  } finally {
+    inDb.close();
+  }
+}
+
+function buildImmediateResponse(command: string, session: Session): string {
+  if (command === '/ping') return '🟢 pong';
+  // /status
+  const status = session.container_status;
+  if (status === 'running') return '⏳ Processing — reply queued until current task finishes';
+  if (status === 'idle') {
+    if (session.last_active) {
+      const ageMs = Date.now() - new Date(session.last_active).getTime();
+      const ageMins = Math.round(ageMs / 60_000);
+      const ageStr = ageMins < 1 ? 'just now' : ageMins === 1 ? '1 min ago' : `${ageMins} mins ago`;
+      return `🟢 Idle — last active ${ageStr}`;
+    }
+    return '🟢 Idle';
+  }
+  return '🔴 Container stopped';
 }
 
 /**
@@ -445,6 +524,82 @@ async function deliverToAgent(
       log.info('Admin command denied by gate', { command: gate.command, userId, agentGroupId: agent.agent_group_id });
       return;
     }
+    if (gate.action === 'immediate') {
+      let text: string;
+      if (gate.command === '/cancel') {
+        const hadWork = cancelCurrentProcessing(session);
+        text = hadWork ? '❌ Cancelled.' : 'Nothing to cancel — agent is not processing.';
+      } else if (gate.command === '/model') {
+        text = applyModelPreference(session, gate.args ?? '');
+      } else {
+        text = buildImmediateResponse(gate.command, session);
+      }
+      const immediateAdapter = getChannelAdapter(deliveryAddr.channelType ?? event.channelType);
+      if (immediateAdapter && deliveryAddr.platformId) {
+        immediateAdapter
+          .deliver(deliveryAddr.platformId, deliveryAddr.threadId ?? null, {
+            kind: 'chat',
+            content: { text },
+          })
+          .catch((err: unknown) => {
+            log.warn('Immediate command delivery failed', { command: gate.command, err });
+          });
+      }
+      return;
+    }
+  }
+
+  // Extract per-message model override hashtag (#haiku/#sonnet/#opus).
+  // Works for both chat (plain text) and chat-sdk (JSON {text, author}).
+  // Tag is stripped from the content the agent sees; model_override is stored
+  // on the inbound row for the container's poll-loop to pick up.
+  // A brief acknowledgement is written to outbound immediately so the user
+  // knows the hashtag was registered before the agent reply arrives.
+  let effectiveContent = event.message.content;
+  let modelOverride: string | null = null;
+  if (event.message.kind === 'chat' || event.message.kind === 'chat-sdk') {
+    // chat-sdk content is JSON: {text, author, ...}. Extract text, scan for
+    // hashtag, then reconstruct so the rest of the pipeline stays unaware.
+    let textToScan = event.message.content;
+    let parsedSdk: Record<string, unknown> | null = null;
+    if (event.message.kind === 'chat-sdk') {
+      try {
+        const p = JSON.parse(event.message.content) as Record<string, unknown>;
+        if (typeof p.text === 'string') {
+          parsedSdk = p;
+          textToScan = p.text;
+        }
+      } catch {
+        /* fall through — treat as plain text */
+      }
+    }
+
+    const extracted = extractModelOverride(textToScan);
+    modelOverride = extracted.model;
+    if (modelOverride) {
+      effectiveContent = parsedSdk ? JSON.stringify({ ...parsedSdk, text: extracted.text }) : extracted.text;
+
+      log.debug('Model hashtag extracted', {
+        tagName: extracted.tagName,
+        model: modelOverride,
+        agentGroupId: agent.agent_group_id,
+      });
+
+      // Immediate acknowledgement so the user knows the tag landed.
+      // Delivered directly via the channel adapter — outbound.db is
+      // container-owned and opened readonly by the host.
+      const ackAdapter = getChannelAdapter(deliveryAddr.channelType ?? event.channelType);
+      if (ackAdapter && deliveryAddr.platformId) {
+        ackAdapter
+          .deliver(deliveryAddr.platformId, deliveryAddr.threadId ?? null, {
+            kind: 'chat',
+            content: { text: `⚡ ${extracted.tagName}` },
+          })
+          .catch((err: unknown) => {
+            log.warn('Model ack delivery failed', { err });
+          });
+      }
+    }
   }
 
   writeSessionMessage(session.agent_group_id, session.id, {
@@ -454,8 +609,9 @@ async function deliverToAgent(
     platformId: deliveryAddr.platformId,
     channelType: deliveryAddr.channelType,
     threadId: deliveryAddr.threadId,
-    content: event.message.content,
+    content: effectiveContent,
     trigger: wake ? 1 : 0,
+    modelOverride,
   });
 
   log.info('Message routed', {

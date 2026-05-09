@@ -1,0 +1,26 @@
+{
+  "skill_name": "nanoclaw-autonomous-compaction",
+  "evals": [
+    {
+      "id": 0,
+      "eval_name": "implement-autonomous-compaction",
+      "prompt": "I need to implement autonomous context compaction for NanoClaw. The system should detect when token count approaches 200K (Haiku's context window), escalate to Sonnet for session capture, clear the context, and inject a handoff summary for the next message. Sessions should be captured using the existing pipeline (ops/sessions/YYYY-MM-DD-HH.md with frontmatter). Haiku should never capture—only Sonnet does. I also want /compact, /newsession, and 'that's all' triggers, plus an automatic hook that detects token threshold. Show me the full design and the TypeScript code needed.",
+      "expected_output": "Complete system design with hook code, escalation prompt, trigger specs, and integration points",
+      "files": []
+    },
+    {
+      "id": 1,
+      "eval_name": "debug-auto-compaction-not-triggering",
+      "prompt": "I implemented autonomous compaction for NanoClaw, but the automatic hook isn't triggering even though token count is at 160K. Token monitoring should kick in at 150K warning threshold and force escalation at 190K critical. I suspect the hook isn't checking token count correctly or the escalation isn't reaching Sonnet. How do I debug this? What should I check in the message queue, the TokenMonitor class, and the model routing?",
+      "expected_output": "Debugging guide with specific checks: token counting, hook trigger logic, escalation routing to Sonnet",
+      "files": []
+    },
+    {
+      "id": 2,
+      "eval_name": "add-compact-command",
+      "prompt": "I want to add the /compact command to NanoClaw so Vasco can manually trigger compaction. When he sends /compact, it should escalate to Sonnet, Sonnet captures the session (trigger: 'compaction'), generates a handoff summary with decisions + files + log path, clears context, injects the handoff, then responds '*Context compacted. Continuing clean.*' and Haiku continues. Show me the router code, the escalation prompt, and how to integrate with the existing session-capture pipeline.",
+      "expected_output": "Command handler code, escalation prompt, integration with session-capture pipeline",
+      "files": []
+    }
+  ]
+}

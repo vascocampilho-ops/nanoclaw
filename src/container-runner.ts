@@ -5,6 +5,7 @@
  */
 import { ChildProcess, execSync, spawn } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 import { OneCLI } from '@onecli-sh/sdk';
@@ -19,6 +20,7 @@ import {
   ONECLI_URL,
   TIMEZONE,
 } from './config.js';
+import { readEnvFile } from './env.js';
 import { materializeContainerJson } from './container-config.js';
 import { getContainerConfig } from './db/container-configs.js';
 import { updateContainerConfigScalars, updateContainerConfigJson } from './db/container-configs.js';
@@ -310,6 +312,27 @@ function buildMounts(
   // skill symlinks)
   mounts.push({ hostPath: claudeDir, containerPath: '/home/node/.claude', readonly: false });
 
+  // Host git credentials — RO so every agent can clone/push to repos the
+  // host's git creds reach. Bind mount means token rotations on the host
+  // are picked up on next spawn. Gated on existence so installs without
+  // git creds still spawn cleanly. Per-group scoping (fine-grained PATs +
+  // profile selection in container.json) is a planned follow-up.
+  //
+  // The overlay at .gitconfig wraps credential.helper to no-op writes —
+  // without it, every successful auth prints "fatal: unable to write
+  // credential store" because .git-credentials is RO-mounted.
+  const homeDir = os.homedir();
+  const hostGitConfig = path.join(homeDir, '.gitconfig');
+  const hostGitCredentials = path.join(homeDir, '.git-credentials');
+  const gitconfigOverlay = path.join(projectRoot, 'container', 'gitconfig-overlay');
+  if (fs.existsSync(hostGitCredentials) && fs.existsSync(gitconfigOverlay)) {
+    mounts.push({ hostPath: gitconfigOverlay, containerPath: '/home/node/.gitconfig', readonly: true });
+    mounts.push({ hostPath: hostGitCredentials, containerPath: '/home/node/.git-credentials', readonly: true });
+    if (fs.existsSync(hostGitConfig)) {
+      mounts.push({ hostPath: hostGitConfig, containerPath: '/home/node/.gitconfig.host', readonly: true });
+    }
+  }
+
   // Shared agent-runner source — read-only, same code for all groups.
   const agentRunnerSrc = path.join(projectRoot, 'container', 'agent-runner', 'src');
   mounts.push({ hostPath: agentRunnerSrc, containerPath: '/app/src', readonly: true });
@@ -431,6 +454,17 @@ async function buildContainerArgs(
     throw new Error('OneCLI gateway not applied — refusing to spawn container without credentials');
   }
   log.info('OneCLI gateway applied', { containerName });
+
+  // Claude Code CLI auth: OneCLI sets ANTHROPIC_API_KEY=placeholder which the
+  // CLI interprets as an API key (x-api-key header, no oauth beta header).
+  // Anthropic's endpoint rejects that path for OAuth tokens. Pass the host's
+  // OAuth token directly via CLAUDE_CODE_OAUTH_TOKEN and unset the placeholder
+  // API key so the CLI picks the OAuth flow (Authorization: Bearer + beta).
+  const hostEnv = readEnvFile(['CLAUDE_CODE_OAUTH_TOKEN']);
+  if (hostEnv.CLAUDE_CODE_OAUTH_TOKEN) {
+    args.push('-e', `CLAUDE_CODE_OAUTH_TOKEN=${hostEnv.CLAUDE_CODE_OAUTH_TOKEN}`);
+    args.push('-e', 'ANTHROPIC_API_KEY=');
+  }
 
   // Host gateway
   args.push(...hostGatewayArgs());

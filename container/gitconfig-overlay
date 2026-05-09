@@ -1,0 +1,14 @@
+; Container-side git config overlay. Mounted by container-runner.ts at
+; /home/node/.gitconfig (RO). Inherits user.email / user.name from the host's
+; .gitconfig (mounted at .gitconfig.host) and overrides credential.helper so
+; that the store helper's post-auth writeback no-ops instead of failing — the
+; credentials file is RO-mounted, so the inherited "store" helper would emit
+; a misleading "fatal: unable to write credential store" on every successful
+; auth.
+
+[include]
+	path = /home/node/.gitconfig.host
+
+[credential]
+	helper =
+	helper = "!f() { case \"$1\" in store|erase) cat > /dev/null; exit 0;; *) exec git credential-store \"$@\";; esac; }; f"

@@ -66,13 +66,45 @@ export const ABSOLUTE_CEILING_MS = 30 * 60 * 1000;
 // Stuck tolerance window applied per 'processing' claim — "did we see any
 // signs of life since this message was claimed?"
 export const CLAIM_STUCK_MS = 60 * 1000;
-const MAX_TRIES = 5;
-const BACKOFF_BASE_MS = 5000;
+export const MAX_TRIES = 5;
+export const BACKOFF_BASE_MS = 5000;
+
+// Reasons that indicate an infrastructure fault (container died, sweep killed
+// it for ceiling) rather than a problem with the message itself. The same
+// message can legitimately be reset many times by these — counting them
+// toward MAX_TRIES would mark perfectly good messages as failed when the
+// container had been down for a few minutes (e.g. an overnight ceiling kill
+// while the cron-driven vault session was idle).
+const INFRA_RESET_REASONS = new Set(['absolute-ceiling', 'container not running']);
 
 export type StuckDecision =
   | { action: 'ok' }
   | { action: 'kill-ceiling'; heartbeatAgeMs: number; ceilingMs: number }
   | { action: 'kill-claim'; messageId: string; claimAgeMs: number; toleranceMs: number };
+
+export type RetryDecision = { kind: 'fail' } | { kind: 'retry'; backoffMs: number };
+
+/**
+ * Decide whether to fail a stuck-message reset or retry it (with backoff).
+ *
+ * Two-axis decision:
+ *  - reason: was this kill the message's fault (claim-stuck) or the
+ *    container's fault (absolute-ceiling, container not running)?
+ *  - tries: how many times has the same message been reset?
+ *
+ * Only message-fault retries count toward MAX_TRIES → failed. Infrastructure
+ * retries are unbounded but we cap the *backoff* at the same value the final
+ * pre-fail retry would have used, so an indefinitely-down container produces
+ * a steady ~80s retry rhythm instead of an exponentially-stretching one.
+ */
+export function decideRetryAction(args: { reason: string; tries: number }): RetryDecision {
+  const isInfra = INFRA_RESET_REASONS.has(args.reason);
+  if (!isInfra && args.tries >= MAX_TRIES) {
+    return { kind: 'fail' };
+  }
+  const effectiveTries = Math.min(args.tries, MAX_TRIES - 1);
+  return { kind: 'retry', backoffMs: BACKOFF_BASE_MS * Math.pow(2, effectiveTries) };
+}
 
 /**
  * Pure decision for whether a running container should be killed this sweep
@@ -288,7 +320,8 @@ function resetStuckProcessingRows(
     // fresh container will clean the orphan claim on startup.
     if (msg.processAfter && parseSqliteUtc(msg.processAfter) > now) continue;
 
-    if (msg.tries >= MAX_TRIES) {
+    const decision = decideRetryAction({ reason, tries: msg.tries });
+    if (decision.kind === 'fail') {
       markMessageFailed(inDb, msg.id);
       log.warn('Message marked as failed after max retries', {
         messageId: msg.id,
@@ -296,13 +329,12 @@ function resetStuckProcessingRows(
         reason,
       });
     } else {
-      const backoffMs = BACKOFF_BASE_MS * Math.pow(2, msg.tries);
-      const backoffSec = Math.floor(backoffMs / 1000);
+      const backoffSec = Math.floor(decision.backoffMs / 1000);
       retryWithBackoff(inDb, msg.id, backoffSec);
       log.info('Reset stale message with backoff', {
         messageId: msg.id,
         tries: msg.tries,
-        backoffMs,
+        backoffMs: decision.backoffMs,
         reason,
       });
     }

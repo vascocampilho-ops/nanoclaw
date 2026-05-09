@@ -234,14 +234,24 @@ function createPreCompactHook(assistantName?: string): HookCallback {
 // ── Provider ──
 
 /**
- * Claude Code auto-compacts context at this window (tokens). Kept here so
- * the generic bootstrap doesn't need to know about Claude-specific env vars.
- *
- * Operator override: set CLAUDE_CODE_AUTO_COMPACT_WINDOW in the host env to
- * raise or lower the threshold without editing source — useful when running
- * with a 1M-context model variant or when emergency-tuning a deployment.
+ * Default Claude Code auto-compact threshold (input tokens) for non-Opus
+ * models — tuned for Sonnet's 200k context. Opus 4.x has a 1M context, so
+ * it gets a much higher window via {@link autoCompactWindow}. Override per
+ * group with `compactWindow` in container.json, or globally via the
+ * `CLAUDE_CODE_AUTO_COMPACT_WINDOW` env var.
  */
-const CLAUDE_CODE_AUTO_COMPACT_WINDOW = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW || '165000';
+const DEFAULT_AUTO_COMPACT_WINDOW = 165000;
+const OPUS_AUTO_COMPACT_WINDOW = 800000;
+
+function autoCompactWindow(model: string | undefined, override: number | undefined): string {
+  if (typeof override === 'number' && override > 0) return String(Math.floor(override));
+  // Operator override: env var lets emergency-tuning a deployment without
+  // a code edit. Beats the model-derived default but loses to per-group
+  // container.json compactWindow above.
+  if (process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) return process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+  if (model && /^claude-opus/i.test(model)) return String(OPUS_AUTO_COMPACT_WINDOW);
+  return String(DEFAULT_AUTO_COMPACT_WINDOW);
+}
 
 /**
  * Stale-session detection. Matches Claude Code's error text when a
@@ -257,15 +267,16 @@ export class ClaudeProvider implements AgentProvider {
   private mcpServers: Record<string, McpServerConfig>;
   private env: Record<string, string | undefined>;
   private additionalDirectories?: string[];
+  private defaultModel?: string;
+  private compactWindowOverride?: number;
 
   constructor(options: ProviderOptions = {}) {
     this.assistantName = options.assistantName;
     this.mcpServers = options.mcpServers ?? {};
     this.additionalDirectories = options.additionalDirectories;
-    this.env = {
-      ...(options.env ?? {}),
-      CLAUDE_CODE_AUTO_COMPACT_WINDOW,
-    };
+    this.defaultModel = options.model;
+    this.compactWindowOverride = options.compactWindow;
+    this.env = { ...(options.env ?? {}) };
   }
 
   isSessionInvalid(err: unknown): boolean {
@@ -278,6 +289,13 @@ export class ClaudeProvider implements AgentProvider {
     stream.push(input.prompt);
 
     const instructions = input.systemContext?.instructions;
+
+    const model = input.modelOverride ?? this.defaultModel;
+
+    const env = {
+      ...this.env,
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: autoCompactWindow(model, this.compactWindowOverride),
+    };
 
     const sdkResult = sdkQuery({
       prompt: stream,
@@ -292,7 +310,8 @@ export class ClaudeProvider implements AgentProvider {
           ...Object.keys(this.mcpServers).map(mcpAllowPattern),
         ],
         disallowedTools: SDK_DISALLOWED_TOOLS,
-        env: this.env,
+        env,
+        ...(model ? { model } : {}),
         permissionMode: 'bypassPermissions',
         allowDangerouslySkipPermissions: true,
         settingSources: ['project', 'user'],

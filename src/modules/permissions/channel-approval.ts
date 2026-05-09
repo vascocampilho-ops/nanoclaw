@@ -55,6 +55,9 @@ import type { InboundEvent } from '../../channels/adapter.js';
 import type { AgentGroup } from '../../types.js';
 import { pickApprovalDelivery, pickApprover } from '../approvals/primitive.js';
 import { createPendingChannelApproval, hasInFlightChannelApproval } from './db/pending-channel-approvals.js';
+import { extractSenderUserId } from './sender-extract.js';
+import { hasAdminPrivilege } from './db/user-roles.js';
+import { wireChannelToAgent } from './wire-channel.js';
 
 // ── Value constants (response handler in index.ts parses these) ──
 
@@ -140,6 +143,30 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
     });
     return;
   }
+
+  // Fast path: admin sender + single agent group → auto-wire silently.
+  // Covers the "I (the owner) just added the bot to a new chat" common
+  // case — no point making them tap a card to approve their own action when
+  // there's only one possible target.
+  if (agentGroups.length === 1) {
+    const senderUserId = extractSenderUserId(event);
+    if (senderUserId && hasAdminPrivilege(senderUserId, agentGroups[0].id)) {
+      log.info('Channel registration auto-wired (admin sender + single agent group)', {
+        messagingGroupId,
+        agentGroupId: agentGroups[0].id,
+        senderUserId,
+      });
+      await wireChannelToAgent({
+        messagingGroupId,
+        agentGroupId: agentGroups[0].id,
+        event,
+        addedBy: senderUserId,
+        triggeringSenderUserId: senderUserId,
+      });
+      return;
+    }
+  }
+
   // Use first agent group for approver resolution — owners and global admins
   // are returned regardless of which group we pass.
   const referenceGroup = agentGroups[0];

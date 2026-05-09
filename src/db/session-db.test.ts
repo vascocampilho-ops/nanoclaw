@@ -10,7 +10,15 @@ import fs from 'fs';
 import path from 'path';
 import { describe, it, expect, afterEach } from 'vitest';
 
-import { getInboundSourceSessionId, migrateMessagesInTable } from './session-db.js';
+import {
+  ensureSchema,
+  getInboundSourceSessionId,
+  migrateMessagesInTable,
+  setSessionPreference,
+  getSessionPreference,
+  clearSessionPreference,
+  migrateSessionPreferencesTable,
+} from './session-db.js';
 
 const TEST_DIR = '/tmp/nanoclaw-session-db-test';
 const DB_PATH = path.join(TEST_DIR, 'inbound.db');
@@ -89,6 +97,59 @@ describe('migrateMessagesInTable', () => {
 
     expect(getInboundSourceSessionId(db, 'legacy-2')).toBeNull();
     expect(getInboundSourceSessionId(db, 'does-not-exist')).toBeNull();
+    db.close();
+  });
+});
+
+describe('session_preferences helpers', () => {
+  function freshInboundDb(): Database.Database {
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+    fs.mkdirSync(TEST_DIR, { recursive: true });
+    ensureSchema(DB_PATH, 'inbound');
+    return new Database(DB_PATH);
+  }
+
+  it('returns undefined when no preference is set', () => {
+    const db = freshInboundDb();
+    expect(getSessionPreference(db, 'model')).toBeUndefined();
+    db.close();
+  });
+
+  it('round-trips a value via set/get', () => {
+    const db = freshInboundDb();
+    setSessionPreference(db, 'model', 'claude-sonnet-4-6');
+    expect(getSessionPreference(db, 'model')).toBe('claude-sonnet-4-6');
+    db.close();
+  });
+
+  it('overwrites a value on repeated set', () => {
+    const db = freshInboundDb();
+    setSessionPreference(db, 'model', 'claude-haiku-4-5');
+    setSessionPreference(db, 'model', 'claude-opus-4-7');
+    expect(getSessionPreference(db, 'model')).toBe('claude-opus-4-7');
+    db.close();
+  });
+
+  it('clears a value', () => {
+    const db = freshInboundDb();
+    setSessionPreference(db, 'model', 'claude-sonnet-4-6');
+    clearSessionPreference(db, 'model');
+    expect(getSessionPreference(db, 'model')).toBeUndefined();
+    db.close();
+  });
+
+  it('migrateSessionPreferencesTable adds the table to legacy DBs', () => {
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+    fs.mkdirSync(TEST_DIR, { recursive: true });
+    const db = new Database(DB_PATH);
+    // Legacy inbound.db without session_preferences.
+    db.exec(`CREATE TABLE messages_in (id TEXT PRIMARY KEY, content TEXT NOT NULL);`);
+
+    migrateSessionPreferencesTable(db);
+    migrateSessionPreferencesTable(db); // idempotent
+
+    setSessionPreference(db, 'model', 'claude-sonnet-4-6');
+    expect(getSessionPreference(db, 'model')).toBe('claude-sonnet-4-6');
     db.close();
   });
 });

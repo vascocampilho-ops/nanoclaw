@@ -34,6 +34,7 @@ import {
   upsertSessionRouting,
   insertMessage,
   migrateMessagesInTable,
+  migrateSessionPreferencesTable,
 } from './db/session-db.js';
 import { log } from './log.js';
 import type { Session } from './types.js';
@@ -66,6 +67,33 @@ export function outboundDbPath(agentGroupId: string, sessionId: string): string 
 /** Path to the container heartbeat file (touched instead of DB writes). */
 export function heartbeatPath(agentGroupId: string, sessionId: string): string {
   return path.join(sessionDir(agentGroupId, sessionId), '.heartbeat');
+}
+
+/**
+ * Touch the heartbeat file mtime to "now". Called by the host when it
+ * registers a freshly-spawned container as alive. Without this, a stale
+ * heartbeat left on disk by a previous container's last activity (e.g. an
+ * overnight cron wake after >30 min of idle) trips host-sweep's
+ * absolute-ceiling kill within seconds of spawn — before the new container
+ * has had a chance to emit its first SDK event and call touchHeartbeat()
+ * itself. Best-effort: silently swallows fs errors so a transient permission
+ * or missing-dir issue can't block the spawn path.
+ */
+export function freshenHeartbeat(agentGroupId: string, sessionId: string): void {
+  const p = heartbeatPath(agentGroupId, sessionId);
+  const now = new Date();
+  try {
+    fs.utimesSync(p, now, now);
+    return;
+  } catch {
+    // File doesn't exist yet — fall through to create it.
+  }
+  try {
+    fs.writeFileSync(p, '');
+  } catch {
+    // Directory missing or unwritable; the agent-runner will create the file
+    // on its first touchHeartbeat() call.
+  }
 }
 
 /**
@@ -221,6 +249,13 @@ export function writeSessionMessage(
      * Dying containers (past first poll) skip these rows.
      */
     onWake?: 0 | 1;
+    /**
+     * Per-message Claude model override (e.g. "claude-opus-4-7"). Typically
+     * populated by host-side hashtag routing in router.ts. Stored on the
+     * inbound row; resolved into an effective model per batch by the
+     * container's poll-loop before `provider.query()`.
+     */
+    modelOverride?: string | null;
   },
 ): void {
   // Extract base64 attachment data, save to inbox, replace with file paths
@@ -241,6 +276,7 @@ export function writeSessionMessage(
       trigger: message.trigger ?? 1,
       sourceSessionId: message.sourceSessionId ?? null,
       onWake: message.onWake ?? 0,
+      modelOverride: message.modelOverride ?? null,
     });
   } finally {
     db.close();
@@ -361,6 +397,7 @@ function extractAttachmentFiles(
 export function openInboundDb(agentGroupId: string, sessionId: string): Database.Database {
   const db = openInboundDbRaw(inboundDbPath(agentGroupId, sessionId));
   migrateMessagesInTable(db);
+  migrateSessionPreferencesTable(db);
   return db;
 }
 

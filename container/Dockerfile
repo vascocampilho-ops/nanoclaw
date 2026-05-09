@@ -48,7 +48,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         libxshmfence1 \
         ca-certificates \
         curl \
+        ffmpeg \
         git \
+        python3 \
+        python3-venv \
         tini \
         unzip \
     && if [ "$INSTALL_CJK_FONTS" = "true" ]; then \
@@ -110,6 +113,13 @@ RUN --mount=type=cache,target=/root/.cache/pnpm \
 RUN --mount=type=cache,target=/root/.cache/pnpm \
     pnpm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
 
+# ---- markitdown (Microsoft) --------------------------------------------------
+# Isolated venv so we don't fight Debian's PEP 668 externally-managed marker.
+# Symlink into /usr/local/bin so it's on PATH for the unprivileged `node` user.
+RUN python3 -m venv /opt/markitdown \
+    && /opt/markitdown/bin/pip install --no-cache-dir 'markitdown[all]' \
+    && ln -s /opt/markitdown/bin/markitdown /usr/local/bin/markitdown
+
 # ---- ncl CLI wrapper ----------------------------------------------------------
 # Actual script lives in the mounted source at /app/src/cli/ncl.ts.
 RUN printf '#!/bin/sh\nexec bun /app/src/cli/ncl.ts "$@"\n' > /usr/local/bin/ncl && \
@@ -120,9 +130,13 @@ COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
 # ---- Workspace + permissions -------------------------------------------------
-RUN mkdir -p /workspace/group /workspace/extra && \
+# /workspace dirs use sticky world-writable (1777, like /tmp) so the container
+# works regardless of which uid the host runs it as. container-runner.ts adds
+# `--user ${hostUid}:${hostGid}` when host uid is neither 0 nor 1000, and
+# without 1777 the agent process can't write to its own WORKDIR.
+RUN mkdir -p /workspace/group /workspace/extra /workspace/agent && \
     chown -R node:node /workspace && \
-    chmod 777 /home/node
+    chmod 1777 /workspace /workspace/group /workspace/extra /workspace/agent /home/node
 
 USER node
 WORKDIR /workspace/group

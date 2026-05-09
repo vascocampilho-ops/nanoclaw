@@ -1,5 +1,8 @@
-staged=$(git diff --cached --name-only --diff-filter=ACM -- 'src/**/*.ts')
-pnpm run format:fix
-if [ -n "$staged" ]; then
-  echo "$staged" | xargs git add
+#!/bin/sh
+# Format only staged .ts files in src/ (was: prettier --write on whole src/).
+# Prevents commits from sweeping in unrelated format diffs.
+STAGED_TS=$(git diff --cached --name-only --diff-filter=ACM | grep -E '^src/.*\.ts$' || true)
+if [ -n "$STAGED_TS" ]; then
+  echo "$STAGED_TS" | xargs pnpm exec prettier --write
+  echo "$STAGED_TS" | xargs git add
 fi

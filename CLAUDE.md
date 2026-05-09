@@ -288,6 +288,8 @@ This project uses pnpm with `minimumReleaseAge: 4320` (3 days) in `pnpm-workspac
 | [docs/build-and-runtime.md](docs/build-and-runtime.md) | Runtime split (Node host + Bun container), lockfiles, image build surface, CI, key invariants |
 | [docs/v1-to-v2-changes.md](docs/v1-to-v2-changes.md) | v1→v2 architecture diff — vocabulary for where v1 things moved |
 | [docs/migration-dev.md](docs/migration-dev.md) | Migration development guide — testing, debugging, dev loop |
+| [docs/vault-pipeline.md](docs/vault-pipeline.md) | Cron-driven Obsidian-vault automation: scripts, trigger types, mount, dedup, troubleshooting |
+| [docs/vault-agent-instructions.md](docs/vault-agent-instructions.md) | Canonical source for the vault agent's CLAUDE.local.md (dispatch + flows) |
 
 ## Container Build Cache
 

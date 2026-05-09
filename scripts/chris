@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# chris — chat with Chris (vault advisor) over nanoclaw's CLI socket.
+#
+# Routes through the wired cli/local messaging group, so Chris keeps a
+# rolling shared session and has full vault access.
+#
+# Usage:
+#   chris "what's on my plate today?"
+#   echo "..." | chris            # reads from stdin if no args
+#
+# Env:
+#   NANOCLAW_DIR   override path (default /home/claude-agent/nanoclaw)
+
+set -euo pipefail
+
+NANOCLAW_DIR="${NANOCLAW_DIR:-/home/claude-agent/nanoclaw}"
+SOCK="$NANOCLAW_DIR/data/cli.sock"
+
+if [ ! -S "$SOCK" ]; then
+  echo "chris: nanoclaw socket missing at $SOCK" >&2
+  echo "       is the daemon running? (systemctl --user status nanoclaw)" >&2
+  exit 1
+fi
+
+if [ "$#" -eq 0 ]; then
+  if [ -t 0 ]; then
+    echo "usage: chris <message...>   |   echo ... | chris" >&2
+    exit 1
+  fi
+  msg="$(cat)"
+else
+  msg="$*"
+fi
+
+cd "$NANOCLAW_DIR"
+exec pnpm run --silent chat -- "$msg"

@@ -197,6 +197,7 @@ export function initTestSessionDb(): { inbound: Database; outbound: Database } {
       channel_type   TEXT,
       thread_id      TEXT,
       content        TEXT NOT NULL,
+      model_override TEXT,
       on_wake        INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE delivered (
@@ -212,6 +213,11 @@ export function initTestSessionDb(): { inbound: Database; outbound: Database } {
       channel_type    TEXT,
       platform_id     TEXT,
       agent_group_id  TEXT
+    );
+    CREATE TABLE session_preferences (
+      key        TEXT PRIMARY KEY,
+      value      TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     );
   `);
 

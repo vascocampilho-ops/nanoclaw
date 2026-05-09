@@ -55,6 +55,7 @@ export interface ApprovalHandlerContext {
 export type ApprovalHandler = (ctx: ApprovalHandlerContext) => Promise<void>;
 
 const approvalHandlers = new Map<string, ApprovalHandler>();
+const approvalRejectHandlers = new Map<string, ApprovalHandler>();
 
 export function registerApprovalHandler(action: string, handler: ApprovalHandler): void {
   if (approvalHandlers.has(action)) {
@@ -65,6 +66,17 @@ export function registerApprovalHandler(action: string, handler: ApprovalHandler
 
 export function getApprovalHandler(action: string): ApprovalHandler | undefined {
   return approvalHandlers.get(action);
+}
+
+export function registerApprovalRejectHandler(action: string, handler: ApprovalHandler): void {
+  if (approvalRejectHandlers.has(action)) {
+    log.warn('Approval reject handler re-registered (overwriting)', { action });
+  }
+  approvalRejectHandlers.set(action, handler);
+}
+
+export function getApprovalRejectHandler(action: string): ApprovalHandler | undefined {
+  return approvalRejectHandlers.get(action);
 }
 
 // ── Approver picking ──

@@ -119,16 +119,23 @@ export function insertMessage(
      * Dying containers (past first poll) skip these rows.
      */
     onWake?: 0 | 1;
+    /**
+     * Per-message model override (e.g. "claude-opus-4-7"). Container's
+     * poll-loop resolves the effective model per batch: last non-null
+     * override wins.
+     */
+    modelOverride?: string | null;
   },
 ): void {
   db.prepare(
-    `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, thread_id, content, process_after, recurrence, series_id, trigger, source_session_id, on_wake)
-     VALUES (@id, @seq, @kind, @timestamp, 'pending', @platformId, @channelType, @threadId, @content, @processAfter, @recurrence, @id, @trigger, @sourceSessionId, @onWake)`,
+    `INSERT INTO messages_in (id, seq, kind, timestamp, status, platform_id, channel_type, thread_id, content, process_after, recurrence, series_id, trigger, source_session_id, on_wake, model_override)
+     VALUES (@id, @seq, @kind, @timestamp, 'pending', @platformId, @channelType, @threadId, @content, @processAfter, @recurrence, @id, @trigger, @sourceSessionId, @onWake, @modelOverride)`,
   ).run({
     ...message,
     trigger: message.trigger ?? 1,
     onWake: message.onWake ?? 0,
     sourceSessionId: message.sourceSessionId ?? null,
+    modelOverride: message.modelOverride ?? null,
     seq: nextEvenSeq(db),
   });
 }
@@ -329,6 +336,45 @@ export function migrateMessagesInTable(db: Database.Database): void {
     // All existing rows are normal messages, so default 0.
     db.prepare('ALTER TABLE messages_in ADD COLUMN on_wake INTEGER NOT NULL DEFAULT 0').run();
   }
+  if (!cols.has('model_override')) {
+    db.prepare('ALTER TABLE messages_in ADD COLUMN model_override TEXT').run();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// session_preferences (host writes, container reads)
+// ---------------------------------------------------------------------------
+
+/** Add the session_preferences table to pre-existing inbound DBs. Idempotent. */
+export function migrateSessionPreferencesTable(db: Database.Database): void {
+  db.exec(
+    `CREATE TABLE IF NOT EXISTS session_preferences (
+       key        TEXT PRIMARY KEY,
+       value      TEXT NOT NULL,
+       updated_at TEXT NOT NULL
+     )`,
+  );
+}
+
+export function setSessionPreference(db: Database.Database, key: string, value: string): void {
+  db.prepare(
+    `INSERT INTO session_preferences (key, value, updated_at)
+     VALUES (?, ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET
+       value = excluded.value,
+       updated_at = excluded.updated_at`,
+  ).run(key, value);
+}
+
+export function getSessionPreference(db: Database.Database, key: string): string | undefined {
+  const row = db.prepare('SELECT value FROM session_preferences WHERE key = ?').get(key) as
+    | { value: string }
+    | undefined;
+  return row?.value;
+}
+
+export function clearSessionPreference(db: Database.Database, key: string): void {
+  db.prepare('DELETE FROM session_preferences WHERE key = ?').run(key);
 }
 
 /**

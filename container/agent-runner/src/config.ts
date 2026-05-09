@@ -16,6 +16,19 @@ export interface RunnerConfig {
   agentGroupId: string;
   maxMessagesPerPrompt: number;
   mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
+  /** Optional model override for the provider's query. Unset = provider default. */
+  model?: string;
+  /**
+   * Optional auto-escalation config. When set, the poll-loop scores batch
+   * complexity and bumps the model to `to` if the score meets `threshold`
+   * (default 5) — unless a per-message override is already set.
+   */
+  autoEscalate?: { to: string; threshold?: number };
+  /**
+   * Optional override for the Claude Code auto-compact threshold (input
+   * tokens). Unset = provider derives from model (Opus → 800k, others → 165k).
+   */
+  compactWindow?: number;
 }
 
 const DEFAULT_MAX_MESSAGES = 10;
@@ -43,6 +56,9 @@ export function loadConfig(): RunnerConfig {
     agentGroupId: (raw.agentGroupId as string) || '',
     maxMessagesPerPrompt: (raw.maxMessagesPerPrompt as number) || DEFAULT_MAX_MESSAGES,
     mcpServers: (raw.mcpServers as RunnerConfig['mcpServers']) || {},
+    model: (raw.model as string) || undefined,
+    autoEscalate: (raw.autoEscalate as RunnerConfig['autoEscalate']) || undefined,
+    compactWindow: typeof raw.compactWindow === 'number' ? raw.compactWindow : undefined,
   };
 
   return _config;

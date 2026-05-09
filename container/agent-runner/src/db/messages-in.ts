@@ -25,6 +25,12 @@ export interface MessageInRow {
   channel_type: string | null;
   thread_id: string | null;
   content: string;
+  /**
+   * Per-message Claude model override (e.g. "claude-opus-4-7"). Populated
+   * by host-side routing (typically hashtag parsing). Resolved into an
+   * effective model per batch by the poll-loop: last non-null wins.
+   */
+  model_override: string | null;
 }
 
 // Cap on how many messages reach the agent in one prompt. Read from

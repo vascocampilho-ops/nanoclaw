@@ -9,10 +9,19 @@
  */
 import { getDb, hasTable } from './db/connection.js';
 
-export type GateResult = { action: 'pass' } | { action: 'filter' } | { action: 'deny'; command: string };
+export type GateResult =
+  | { action: 'pass' }
+  | { action: 'filter' }
+  | { action: 'deny'; command: string }
+  | { action: 'immediate'; command: string; args?: string };
 
 const FILTERED_COMMANDS = new Set(['/help', '/login', '/logout', '/doctor', '/config', '/remote-control']);
 const ADMIN_COMMANDS = new Set(['/clear', '/compact', '/context', '/cost', '/files']);
+// Handled immediately by the host — never queued for the agent.
+const IMMEDIATE_COMMANDS = new Set(['/ping', '/status', '/cancel']);
+// Admin-only immediate commands. Carry an `args` payload (rest of the line)
+// so the router dispatcher can act on it.
+const IMMEDIATE_ADMIN_COMMANDS = new Set(['/model']);
 
 /**
  * Classify a message and decide whether it should reach the container.
@@ -31,9 +40,20 @@ export function gateCommand(content: string, userId: string | null, agentGroupId
 
   if (!text.startsWith('/')) return { action: 'pass' };
 
-  const command = text.split(/\s/)[0].toLowerCase();
+  const firstSpace = text.search(/\s/);
+  const command = (firstSpace === -1 ? text : text.slice(0, firstSpace)).toLowerCase();
+  const args = firstSpace === -1 ? '' : text.slice(firstSpace + 1).trim();
 
   if (FILTERED_COMMANDS.has(command)) return { action: 'filter' };
+
+  if (IMMEDIATE_COMMANDS.has(command)) return { action: 'immediate', command };
+
+  if (IMMEDIATE_ADMIN_COMMANDS.has(command)) {
+    if (isAdmin(userId, agentGroupId)) {
+      return { action: 'immediate', command, args };
+    }
+    return { action: 'deny', command };
+  }
 
   if (ADMIN_COMMANDS.has(command)) {
     if (isAdmin(userId, agentGroupId)) {

@@ -1,8 +1,11 @@
+import { getConfig } from './config.js';
+import { scoreComplexity } from './complexity.js';
 import { findByName, getAllDestinations, type DestinationEntry } from './destinations.js';
 import { getPendingMessages, markProcessing, markCompleted, type MessageInRow } from './db/messages-in.js';
 import { writeMessageOut } from './db/messages-out.js';
 import { getInboundDb, touchHeartbeat, clearStaleProcessingAcks } from './db/connection.js';
 import { clearContinuation, migrateLegacyContinuation, setContinuation } from './db/session-state.js';
+import { getSessionPreference, MODEL_PREF_KEY } from './db/session-prefs.js';
 import { clearCurrentInReplyTo, setCurrentInReplyTo } from './current-batch.js';
 import {
   formatMessages,
@@ -165,6 +168,34 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
     // provider natively handles slash commands), others get XML.
     const prompt = formatMessagesWithCommands(keep, config.provider.supportsNativeSlashCommands);
 
+    // Resolve per-batch model override.
+    //
+    //   1. Per-message hashtag override (host-side): if any message in the
+    //      batch carries model_override, the last non-null wins. Explicit
+    //      user intent always beats heuristics.
+    //   2. Sticky session preference (host-side, set via /model <name>):
+    //      written by the host router into session_preferences['model']
+    //      until cleared. Survives across batches.
+    //   3. Complexity-based auto-escalation (container-side): if opt-in via
+    //      container.json autoEscalate and no override from steps 1/2, score
+    //      the batch and bump to the escalation model when threshold hit.
+    //   4. Otherwise fall back to the provider's default (ProviderOptions.model,
+    //      from container.json top-level `model`, or the SDK default).
+    let modelOverride = resolveStickyModel(keep);
+    if (modelOverride) {
+      log(`Model override resolved (per-message or sticky): ${modelOverride}`);
+    } else {
+      const autoEscalate = tryGetAutoEscalate();
+      if (autoEscalate) {
+        const score = scoreComplexity(keep);
+        const threshold = autoEscalate.threshold ?? 5;
+        if (score >= threshold) {
+          modelOverride = autoEscalate.to;
+          log(`Auto-escalated to ${autoEscalate.to} (complexity score ${score} >= ${threshold})`);
+        }
+      }
+    }
+
     log(`Processing ${keep.length} message(s), kinds: ${[...new Set(keep.map((m) => m.kind))].join(',')}`);
 
     const query = config.provider.query({
@@ -172,6 +203,7 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
       continuation,
       cwd: config.cwd,
       systemContext: config.systemContext,
+      modelOverride,
     });
 
     // Process the query while concurrently polling for new messages
@@ -220,10 +252,42 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
 }
 
 /**
- * Format messages, handling passthrough commands differently.
+ * Resolve the effective model override for a batch.
+ *
+ * Per-message `model_override` (set by host hashtag parsing) wins — last
+ * non-null in the batch matches v1's "latest user intent" semantics. If no
+ * message in the batch carried an override, fall back to the sticky session
+ * preference written by `/model <name>`. Returns undefined when neither
+ * source has an opinion (caller falls through to auto-escalate / default).
+ *
+ * Exported for unit testing — keep the precedence isolated from poll-loop
+ * orchestration concerns.
+ */
+export function resolveStickyModel(messages: MessageInRow[]): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const override = messages[i].model_override;
+    if (override) return override;
+  }
+  return getSessionPreference(MODEL_PREF_KEY);
+}
+
+/** Read autoEscalate from container.json. Returns undefined if unset or config failed to load. */
+function tryGetAutoEscalate(): { to: string; threshold?: number } | undefined {
+  try {
+    return getConfig().autoEscalate;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Format messages, handling SDK-native commands differently.
  * When the provider handles slash commands natively (Claude Code),
- * passthrough commands are sent raw (no XML wrapping) so the SDK can
- * dispatch them. Otherwise they fall through to standard XML formatting.
+ * admin-category commands (/compact, /context, /cost, /files) are sent
+ * raw so the SDK dispatches them. Passthrough slash commands (/newsession,
+ * /tasks, /model, /ping, etc.) are XML-wrapped like normal messages so
+ * the agent's CLAUDE.local.md command table handles them — sending unknown
+ * commands raw causes the SDK to error with "Unknown slash command".
  */
 function formatMessagesWithCommands(messages: MessageInRow[], nativeSlashCommands: boolean): string {
   const parts: string[] = [];
@@ -232,7 +296,7 @@ function formatMessagesWithCommands(messages: MessageInRow[], nativeSlashCommand
   for (const msg of messages) {
     if (nativeSlashCommands && (msg.kind === 'chat' || msg.kind === 'chat-sdk')) {
       const cmdInfo = categorizeMessage(msg);
-      if (cmdInfo.category === 'passthrough' || cmdInfo.category === 'admin') {
+      if (cmdInfo.category === 'admin') {
         // Flush normal batch first
         if (normalBatch.length > 0) {
           parts.push(formatMessages(normalBatch));
@@ -457,7 +521,7 @@ function dispatchResultText(text: string, routing: RoutingContext): void {
       scratchpadParts.push(`[dropped: unknown destination "${toName}"] ${body}`);
       continue;
     }
-    sendToDestination(dest, body, routing);
+    sendToDestination(dest, stripInternalTags(body), routing);
     sent++;
   }
   if (lastIndex < text.length) {
