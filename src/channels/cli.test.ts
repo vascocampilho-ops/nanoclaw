@@ -110,3 +110,97 @@ describe('cli channel wire format', () => {
     b.end();
   });
 });
+
+describe('cli channel RPC', () => {
+  beforeEach(async () => {
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+    fs.mkdirSync(TEST_DIR, { recursive: true });
+
+    const { initTestDb, runMigrations, createAgentGroup, createSession } = await import('../db/index.js');
+    const db = initTestDb();
+    runMigrations(db);
+
+    const now = new Date().toISOString();
+    createAgentGroup({ id: 'ag-rpc-1', name: 'Nando', folder: 'nando', agent_provider: null, created_at: now });
+    createAgentGroup({ id: 'ag-rpc-2', name: 'Fitness', folder: 'fitness', agent_provider: null, created_at: now });
+    createSession({
+      id: 'sess-rpc-1',
+      agent_group_id: 'ag-rpc-1',
+      messaging_group_id: null,
+      thread_id: null,
+      agent_provider: null,
+      status: 'active',
+      container_status: 'idle',
+      last_active: now,
+      created_at: now,
+    });
+  });
+
+  afterEach(async () => {
+    const { teardownChannelAdapters } = await import('./channel-registry.js');
+    await teardownChannelAdapters();
+    const { closeDb } = await import('../db/index.js');
+    closeDb();
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+  });
+
+  it('listAgents RPC returns wired agent groups', async () => {
+    await startCliAdapter();
+
+    const client = await connectClient();
+    const lines = collectLines(client);
+
+    client.write(JSON.stringify({ rpc: 'listAgents', id: 'r1' }) + '\n');
+    await sleep(80);
+
+    const reply = lines.map((l) => JSON.parse(l)).find((p) => p.id === 'r1');
+    expect(reply).toBeDefined();
+    expect(reply.event).toBe('rpc.result');
+    expect(Array.isArray(reply.payload)).toBe(true);
+    expect(reply.payload).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'ag-rpc-1', name: 'Nando', folder: 'nando' }),
+        expect.objectContaining({ id: 'ag-rpc-2', name: 'Fitness', folder: 'fitness' }),
+      ]),
+    );
+
+    client.end();
+  });
+
+  it('listSessions RPC returns sessions for the requested agent group', async () => {
+    await startCliAdapter();
+
+    const client = await connectClient();
+    const lines = collectLines(client);
+
+    client.write(JSON.stringify({ rpc: 'listSessions', id: 'r2', agentGroupId: 'ag-rpc-1' }) + '\n');
+    await sleep(80);
+
+    const reply = lines.map((l) => JSON.parse(l)).find((p) => p.id === 'r2');
+    expect(reply).toBeDefined();
+    expect(reply.event).toBe('rpc.result');
+    expect(Array.isArray(reply.payload)).toBe(true);
+    expect(reply.payload).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: 'sess-rpc-1', agent_group_id: 'ag-rpc-1' })]),
+    );
+
+    client.end();
+  });
+
+  it('unknown RPC name returns rpc.error', async () => {
+    await startCliAdapter();
+
+    const client = await connectClient();
+    const lines = collectLines(client);
+
+    client.write(JSON.stringify({ rpc: 'doesNotExist', id: 'r3' }) + '\n');
+    await sleep(80);
+
+    const reply = lines.map((l) => JSON.parse(l)).find((p) => p.id === 'r3');
+    expect(reply).toBeDefined();
+    expect(reply.event).toBe('rpc.error');
+    expect(typeof reply.payload?.message).toBe('string');
+
+    client.end();
+  });
+});

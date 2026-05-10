@@ -38,6 +38,8 @@ import net from 'net';
 import path from 'path';
 
 import { DATA_DIR } from '../config.js';
+import { getAllAgentGroups } from '../db/agent-groups.js';
+import { getSessionsByAgentGroup } from '../db/sessions.js';
 import { log } from '../log.js';
 import type { ChannelAdapter, ChannelSetup, DeliveryAddress, InboundEvent, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
@@ -167,7 +169,7 @@ function createAdapter(): ChannelAdapter {
         const line = buffer.slice(0, idx).trim();
         buffer = buffer.slice(idx + 1);
         if (!line) continue;
-        void handleLine(line, config, claimChatSlot);
+        void handleLine(line, config, claimChatSlot, socket);
       }
     });
 
@@ -181,20 +183,34 @@ function createAdapter(): ChannelAdapter {
     });
   }
 
-  async function handleLine(line: string, config: ChannelSetup, claimChatSlot: () => void): Promise<void> {
-    let payload: {
-      text?: unknown;
-      to?: unknown;
-      reply_to?: unknown;
-      sender?: unknown;
-      senderId?: unknown;
-    };
+  async function handleLine(
+    line: string,
+    config: ChannelSetup,
+    claimChatSlot: () => void,
+    socket: net.Socket,
+  ): Promise<void> {
+    let payload: Record<string, unknown>;
     try {
       payload = JSON.parse(line);
     } catch (err) {
       log.warn('CLI: ignoring non-JSON line from client', { line });
       return;
     }
+
+    // RPC branch — replies on this connection without claiming the chat slot,
+    // so a TUI client can interleave chat (claims slot) and RPC (does not).
+    if (typeof payload.rpc === 'string') {
+      const id = typeof payload.id === 'string' ? payload.id : null;
+      try {
+        const result = await handleRpc(payload.rpc, payload);
+        socket.write(JSON.stringify({ event: 'rpc.result', id, payload: result }) + '\n');
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        socket.write(JSON.stringify({ event: 'rpc.error', id, payload: { message } }) + '\n');
+      }
+      return;
+    }
+
     if (typeof payload.text !== 'string' || payload.text.length === 0) return;
 
     const to = parseAddress(payload.to);
@@ -244,6 +260,26 @@ function createAdapter(): ChannelAdapter {
       });
     } catch (err) {
       log.error('CLI: onInbound threw', { err });
+    }
+  }
+
+  async function handleRpc(name: string, payload: Record<string, unknown>): Promise<unknown> {
+    switch (name) {
+      case 'listAgents':
+        return getAllAgentGroups().map((g) => ({ id: g.id, name: g.name, folder: g.folder }));
+      case 'listSessions': {
+        const agentGroupId = payload.agentGroupId;
+        if (typeof agentGroupId !== 'string' || agentGroupId.length === 0) {
+          throw new Error('listSessions requires agentGroupId (string)');
+        }
+        return getSessionsByAgentGroup(agentGroupId).sort((a, b) => {
+          const aKey = a.last_active ?? a.created_at;
+          const bKey = b.last_active ?? b.created_at;
+          return bKey.localeCompare(aKey);
+        });
+      }
+      default:
+        throw new Error(`unknown rpc: ${name}`);
     }
   }
 
