@@ -26,10 +26,16 @@ export interface ProviderOptions {
   env?: Record<string, string | undefined>;
   additionalDirectories?: string[];
   /**
-   * Model identifier (e.g. "claude-opus-4-7"). Interpreted by the provider;
-   * providers that don't honor a per-query model should ignore it.
+   * Model identifier (e.g. "claude-opus-4-7") or alias (`sonnet`, `opus`,
+   * `haiku`). Interpreted by the provider; providers that don't honor a
+   * per-query model should ignore it.
    */
   model?: string;
+  /**
+   * Reasoning effort (`'low' | 'medium' | 'high' | 'xhigh' | 'max'`). Passed
+   * through to the underlying SDK. If omitted, the SDK default is used.
+   */
+  effort?: string;
   /**
    * Optional override for the auto-compact threshold (input tokens). When
    * unset, the provider derives a sensible default from the model — Opus

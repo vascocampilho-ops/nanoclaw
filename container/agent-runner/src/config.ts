@@ -18,6 +18,8 @@ export interface RunnerConfig {
   mcpServers: Record<string, { command: string; args: string[]; env: Record<string, string> }>;
   /** Optional model override for the provider's query. Unset = provider default. */
   model?: string;
+  /** Optional effort/reasoning level override for the provider. */
+  effort?: string;
   /**
    * Optional auto-escalation config. When set, the poll-loop scores batch
    * complexity and bumps the model to `to` if the score meets `threshold`
@@ -57,6 +59,7 @@ export function loadConfig(): RunnerConfig {
     maxMessagesPerPrompt: (raw.maxMessagesPerPrompt as number) || DEFAULT_MAX_MESSAGES,
     mcpServers: (raw.mcpServers as RunnerConfig['mcpServers']) || {},
     model: (raw.model as string) || undefined,
+    effort: (raw.effort as string) || undefined,
     autoEscalate: (raw.autoEscalate as RunnerConfig['autoEscalate']) || undefined,
     compactWindow: typeof raw.compactWindow === 'number' ? raw.compactWindow : undefined,
   };

@@ -268,6 +268,7 @@ export class ClaudeProvider implements AgentProvider {
   private env: Record<string, string | undefined>;
   private additionalDirectories?: string[];
   private defaultModel?: string;
+  private effort?: string;
   private compactWindowOverride?: number;
 
   constructor(options: ProviderOptions = {}) {
@@ -275,6 +276,7 @@ export class ClaudeProvider implements AgentProvider {
     this.mcpServers = options.mcpServers ?? {};
     this.additionalDirectories = options.additionalDirectories;
     this.defaultModel = options.model;
+    this.effort = options.effort;
     this.compactWindowOverride = options.compactWindow;
     this.env = { ...(options.env ?? {}) };
   }
@@ -312,6 +314,8 @@ export class ClaudeProvider implements AgentProvider {
         disallowedTools: SDK_DISALLOWED_TOOLS,
         env,
         ...(model ? { model } : {}),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ...(this.effort ? { effort: this.effort as any } : {}),
         permissionMode: 'bypassPermissions',
         allowDangerouslySkipPermissions: true,
         settingSources: ['project', 'user'],
