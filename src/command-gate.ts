@@ -22,6 +22,11 @@ const IMMEDIATE_COMMANDS = new Set(['/ping', '/status', '/cancel']);
 // Admin-only immediate commands. Carry an `args` payload (rest of the line)
 // so the router dispatcher can act on it.
 const IMMEDIATE_ADMIN_COMMANDS = new Set(['/model']);
+// Commands that semantically reset the session — sticky session preferences
+// (e.g. `/model` choice) shouldn't survive across them. `/clear` wipes SDK
+// context; `/newsession` is a passthrough but the user's mental model is
+// "fresh start". Both should drop the sticky model.
+const SESSION_RESET_COMMANDS = new Set(['/clear', '/newsession']);
 
 /**
  * Classify a message and decide whether it should reach the container.
@@ -64,6 +69,26 @@ export function gateCommand(content: string, userId: string | null, agentGroupId
 
   // Unknown slash commands pass through (the agent/SDK handles them)
   return { action: 'pass' };
+}
+
+/**
+ * True if the message starts with a slash command that semantically resets
+ * the session — see `SESSION_RESET_COMMANDS`. The router uses this to clear
+ * sticky session preferences before the command flows through to the
+ * container, so the next batch starts with no carry-over.
+ */
+export function isSessionResetCommand(content: string): boolean {
+  let text: string;
+  try {
+    const parsed = JSON.parse(content);
+    text = (parsed.text || '').trim();
+  } catch {
+    text = content.trim();
+  }
+  if (!text.startsWith('/')) return false;
+  const firstSpace = text.search(/\s/);
+  const command = (firstSpace === -1 ? text : text.slice(0, firstSpace)).toLowerCase();
+  return SESSION_RESET_COMMANDS.has(command);
 }
 
 function isAdmin(userId: string | null, agentGroupId: string): boolean {
