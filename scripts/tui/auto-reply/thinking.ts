@@ -8,3 +8,17 @@ export function formatThinkingLevels(_provider?: string, _model?: string, _separ
 export function listThinkingLevelLabels(_provider?: string, _model?: string): string[] {
   return [];
 }
+
+export type ResponseUsageMode = 'compact' | 'verbose' | 'off' | 'tokens';
+
+export function normalizeUsageDisplay(raw?: string | null): string | undefined {
+  if (raw == null) return undefined;
+  const v = String(raw).trim().toLowerCase();
+  if (v === 'compact' || v === 'verbose' || v === 'off' || v === 'tokens') return v;
+  return undefined;
+}
+
+export function resolveResponseUsageMode(raw?: string | null): ResponseUsageMode {
+  const v = normalizeUsageDisplay(raw);
+  return (v as ResponseUsageMode | undefined) ?? 'compact';
+}

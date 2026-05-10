@@ -2,6 +2,7 @@
 // implementation lands in Phase 2; this stub satisfies the TuiBackend
 // contract so the TUI can be wired and rendered against an empty world.
 import type { ChatSendOptions, TuiAgentsList, TuiBackend, TuiEvent, TuiModelChoice, TuiSessionList } from './tui-backend.js';
+import type { SessionsPatchParams, SessionsPatchResult } from './gateway/protocol/index.js';
 
 export class CliSocketChatClient implements TuiBackend {
   connection: { url: string };
@@ -43,8 +44,8 @@ export class CliSocketChatClient implements TuiBackend {
     return { defaultId: '', mainKey: '', scope: 'global', agents: [] };
   }
 
-  async patchSession(opts: { sessionId: string; updates: Record<string, unknown> }): Promise<{ ok: boolean; sessionId: string }> {
-    return { ok: true, sessionId: opts.sessionId };
+  async patchSession(opts: SessionsPatchParams): Promise<SessionsPatchResult> {
+    return { ok: true, sessionId: opts.sessionId ?? '' };
   }
 
   async resetSession(_key: string, _reason?: 'new' | 'reset'): Promise<unknown> {
