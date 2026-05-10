@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# nclaw — launch the NanoClaw TUI.
+#
+# Per-window chat client that talks to the running NanoClaw host over
+# data/cli.sock. The v1 Python `claw` CLI lives next door at scripts/claw.
+set -euo pipefail
+exec pnpm exec tsx "$(dirname "$0")/tui/index.ts" "$@"
