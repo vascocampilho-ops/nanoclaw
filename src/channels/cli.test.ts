@@ -187,6 +187,53 @@ describe('cli channel RPC', () => {
     client.end();
   });
 
+  it('claim_chat RPC claims the chat slot so deliver() reaches a TUI client', async () => {
+    await startCliAdapter();
+
+    const { getChannelAdapter } = await import('./channel-registry.js');
+
+    const client = await connectClient();
+    const lines = collectLines(client);
+
+    // Claim the slot via RPC — no plain chat involved.
+    client.write(JSON.stringify({ rpc: 'claim_chat', id: 'rc1' }) + '\n');
+    await sleep(60);
+
+    const ack = lines.map((l) => JSON.parse(l)).find((p) => p.id === 'rc1');
+    expect(ack).toBeDefined();
+    expect(ack.event).toBe('rpc.result');
+    expect(ack.payload).toEqual(expect.objectContaining({ ok: true }));
+
+    // deliver() should now reach this client even though we never sent a plain
+    // chat frame.
+    const adapter = getChannelAdapter('cli');
+    await adapter!.deliver('local', null, { kind: 'chat', content: { text: 'pong' } });
+    await sleep(60);
+
+    const parsed = lines.map((l) => JSON.parse(l));
+    expect(parsed.some((p) => p.event === 'chat' && p.payload?.text === 'pong')).toBe(true);
+
+    client.end();
+  });
+
+  it('claim_chat supersedes an existing chat client', async () => {
+    await startCliAdapter();
+
+    const a = await connectClient();
+    const aLines = collectLines(a);
+    a.write(JSON.stringify({ text: 'first' }) + '\n');
+    await sleep(50);
+
+    const b = await connectClient();
+    b.write(JSON.stringify({ rpc: 'claim_chat', id: 'rc2' }) + '\n');
+    await sleep(60);
+
+    expect(aLines.some((l) => l.includes('superseded'))).toBe(true);
+
+    a.end();
+    b.end();
+  });
+
   it('unknown RPC name returns rpc.error', async () => {
     await startCliAdapter();
 

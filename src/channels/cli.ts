@@ -173,6 +173,14 @@ function createAdapter(): ChannelAdapter {
       }
     });
 
+    // TUI clients (`scripts/tui/`) call `claim_chat` after connect so they
+    // can hold the chat slot while sending routed frames. Without this
+    // primitive, the only way to claim the slot is to send a plain chat
+    // frame, which is a real user message — fine for `scripts/chat.ts`,
+    // wrong for a TUI that needs the slot held silently. The closure
+    // captures `claimChatSlot`; `handleLine` threads it into `handleRpc`.
+    // See PROTOCOL.md and src/channels/cli.test.ts for the contract.
+
     socket.on('close', () => {
       if (client === socket) client = null;
       if (claimedChatSlot) log.info('CLI client disconnected');
@@ -197,12 +205,14 @@ function createAdapter(): ChannelAdapter {
       return;
     }
 
-    // RPC branch — replies on this connection without claiming the chat slot,
-    // so a TUI client can interleave chat (claims slot) and RPC (does not).
+    // RPC branch — replies on this connection without claiming the chat slot
+    // (so a TUI client can interleave chat-slot-affecting writes and idle
+    // RPC). The one exception is `claim_chat`, which is the explicit slot
+    // primitive used by TUI clients before sending routed frames.
     if (typeof payload.rpc === 'string') {
       const id = typeof payload.id === 'string' ? payload.id : null;
       try {
-        const result = await handleRpc(payload.rpc, payload);
+        const result = await handleRpc(payload.rpc, payload, claimChatSlot);
         socket.write(JSON.stringify({ event: 'rpc.result', id, payload: result }) + '\n');
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -263,8 +273,18 @@ function createAdapter(): ChannelAdapter {
     }
   }
 
-  async function handleRpc(name: string, payload: Record<string, unknown>): Promise<unknown> {
+  async function handleRpc(
+    name: string,
+    payload: Record<string, unknown>,
+    claimChatSlot: () => void,
+  ): Promise<unknown> {
     switch (name) {
+      case 'claim_chat':
+        // Idempotent slot claim. Evicts any other chat client via the existing
+        // supersede dance. TUI clients call this on connect so they can hold
+        // the slot while sending routed frames (which do NOT auto-claim).
+        claimChatSlot();
+        return { ok: true };
       case 'listAgents':
         return getAllAgentGroups().map((g) => ({ id: g.id, name: g.name, folder: g.folder }));
       case 'listSessions': {
