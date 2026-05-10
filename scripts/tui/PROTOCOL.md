@@ -71,8 +71,16 @@ Available commands:
 
 | Command        | Args                       | Returns                                              |
 |----------------|----------------------------|------------------------------------------------------|
+| `claim_chat`   | —                          | `{ok: true}` (always; idempotent)                    |
 | `listAgents`   | —                          | `Array<{id, name, folder}>` (alphabetical by name)   |
 | `listSessions` | `agentGroupId: string`     | `Array<Session>` (recent first by `last_active`)     |
+
+`claim_chat` is the explicit slot-claim primitive used by TUI clients
+that want to hold the chat slot while sending routed frames. Plain
+chat frames already claim implicitly; `claim_chat` makes the claim
+silent (no fake user message) and runs the same supersede dance as
+plain chat — a previously connected chat client receives
+`{"text":"[superseded by a newer client]"}` and is closed.
 
 Future commands intended (not yet implemented): `listModels`,
 `patchSession`, `resetSession`.
@@ -162,11 +170,14 @@ slot). The TUI prevents this naturally via `state.pendingChatRunId` /
 with the `payload.message` field. Calls before connect throw
 `"CliSocketChatClient: not connected"`.
 
-**Phase 3 hook.** Per-agent routing will need to send routed frames
-(with a `to` field). Routed frames today do **not** claim the chat
-slot, so adding an explicit claim primitive (e.g. `{op:'claim_chat'}`
-on the same socket, or implicit claim when `reply_to.channelType ===
-'cli'`) is a prerequisite. Pinned in this doc and in `cli-socket-chat.ts`.
+**Claiming the chat slot from a TUI.** Routed frames (`to: ...`) do
+**not** claim the chat slot, so a TUI that wants replies from a
+routed agent target must call the `claim_chat` RPC first. The TUI
+backend (`CliSocketChatClient.start()`) issues `claim_chat` after the
+socket `'connect'` event fires and only resolves `onConnected` once
+the RPC ack arrives — anything sent before that is buffered. The
+slot is held until the socket closes or another chat client (either
+plain-chat or another `claim_chat`) supersedes it.
 
 ## Stability and versioning
 
