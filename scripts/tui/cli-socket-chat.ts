@@ -1,8 +1,9 @@
 // nanoclaw transport for the TUI — opens a Unix socket connection to the
 // host's `data/cli.sock`, wraps the wire protocol in the openclaw TuiBackend
-// interface. Phase 2 implements the bare minimum: chat send/receive (plain
-// chat, claims chat slot) and the listAgents/listSessions RPCs from Phase 0.
-// Per-agent routed-frame support comes in Phase 3.
+// interface. Phase 2 added plain-chat send/receive + listAgents/listSessions
+// RPCs. Phase 3 adds per-agent routed sends + the claim_chat handshake:
+// on connect, the client issues `claim_chat` so it holds the chat slot
+// while sending routed frames (which do NOT auto-claim).
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
 
@@ -28,6 +29,21 @@ type RawSession = {
   created_at?: string;
 };
 
+export interface RouteTarget {
+  channelType: string;
+  platformId: string;
+  threadId: string | null;
+}
+
+export interface CliSocketChatOptions {
+  /** When set, sendChat() writes a routed frame targeting this address. */
+  target?: RouteTarget;
+  /** Stamped on routed frames so the host attributes the message to the operator. */
+  senderId?: string;
+  /** Returned as `defaultId` from listAgents() when set — drives the TUI header. */
+  defaultAgentId?: string;
+}
+
 export class CliSocketChatClient implements TuiBackend {
   connection: { url: string };
   onEvent?: (evt: TuiEvent) => void;
@@ -46,9 +62,11 @@ export class CliSocketChatClient implements TuiBackend {
   // slot is sufficient for Phase 2.
   private lastSendChat: { sessionKey: string; runId: string } | null = null;
   private nextEventSeq = 1;
+  private opts: CliSocketChatOptions;
 
-  constructor(socketPath: string) {
+  constructor(socketPath: string, opts: CliSocketChatOptions = {}) {
     this.socketPath = socketPath;
+    this.opts = opts;
     this.connection = { url: `unix://${socketPath}` };
   }
 
@@ -58,7 +76,16 @@ export class CliSocketChatClient implements TuiBackend {
     const sock = net.connect(this.socketPath);
     this.socket = sock;
     sock.on('connect', () => {
-      this.onConnected?.();
+      // Hold the chat slot before announcing connectedness. Routed frames
+      // (the per-agent flow) don't auto-claim; without claim_chat, replies
+      // from the agent never reach this socket. Failure here means routed
+      // sends would be silently dropped, so we surface it as a disconnect.
+      void this.rpc('claim_chat', {})
+        .then(() => this.onConnected?.())
+        .catch((err: unknown) => {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.onDisconnected?.(`claim_chat failed: ${reason}`);
+        });
     });
     sock.on('data', (chunk: Buffer) => this.handleChunk(chunk));
     sock.on('close', () => {
@@ -90,7 +117,21 @@ export class CliSocketChatClient implements TuiBackend {
   async sendChat(opts: ChatSendOptions): Promise<{ runId: string }> {
     const runId = opts.runId ?? randomUUID();
     this.lastSendChat = { sessionKey: opts.sessionKey, runId };
-    this.write({ text: opts.message });
+    if (this.opts.target && this.opts.senderId) {
+      // Routed frame: target a specific messaging group, ask cli.sock to
+      // route replies back to us via `reply_to`. The chat slot is already
+      // ours from the start() claim_chat handshake, so the host's
+      // deliver() to cli/local lands here.
+      this.write({
+        text: opts.message,
+        to: this.opts.target,
+        reply_to: { channelType: 'cli', platformId: 'local', threadId: null },
+        sender: 'cli',
+        senderId: this.opts.senderId,
+      });
+    } else {
+      this.write({ text: opts.message });
+    }
     return { runId };
   }
 
@@ -127,7 +168,7 @@ export class CliSocketChatClient implements TuiBackend {
     const raw = (await this.rpc('listAgents', {})) as RawAgent[];
     const first = raw[0];
     return {
-      defaultId: first?.id ?? '',
+      defaultId: this.opts.defaultAgentId ?? first?.id ?? '',
       mainKey: '_main',
       scope: 'global',
       agents: raw.map((g) => ({ id: g.id, name: g.name })),

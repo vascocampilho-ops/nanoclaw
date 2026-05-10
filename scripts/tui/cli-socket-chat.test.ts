@@ -177,6 +177,107 @@ describe('CliSocketChatClient (Phase 2)', () => {
     }
   });
 
+  it('start() awaits claim_chat before firing onConnected', async () => {
+    // claim_chat is the slot-claim primitive — onConnected must not fire
+    // until the server has ack'd, otherwise the TUI would send routed frames
+    // before holding the slot and miss replies.
+    const sockPath = path.join(TEST_DIR, 'cli.sock');
+    const client = new CliSocketChatClient(sockPath);
+    let onConnectedFired = false;
+    let chatAckArrived = false;
+
+    // Hook the underlying socket-message stream to verify claim_chat was sent.
+    const rawWrites: string[] = [];
+    const origStart = client.start.bind(client);
+    client.start = () => {
+      origStart();
+      const sock = (client as unknown as { socket: { write: (s: string) => void } | null }).socket;
+      if (sock) {
+        const origWrite = sock.write;
+        sock.write = ((data: string) => {
+          rawWrites.push(typeof data === 'string' ? data : String(data));
+          return origWrite.call(sock, data);
+        }) as typeof sock.write;
+      }
+    };
+    client.onConnected = () => {
+      onConnectedFired = true;
+    };
+
+    await new Promise<void>((resolve) => {
+      const interval = setInterval(() => {
+        if (onConnectedFired) {
+          chatAckArrived = rawWrites.some((w) => w.includes('claim_chat'));
+          clearInterval(interval);
+          resolve();
+        }
+      }, 20);
+      client.start();
+    });
+
+    expect(chatAckArrived).toBe(true);
+    client.stop();
+    await sleep(20);
+  });
+
+  it('sendChat with target writes a routed frame (to/reply_to/senderId)', async () => {
+    const sockPath = path.join(TEST_DIR, 'cli.sock');
+    const client = new CliSocketChatClient(sockPath, {
+      target: { channelType: 'cli', platformId: 'local-nando', threadId: null },
+      senderId: 'telegram:42',
+    });
+    await new Promise<void>((resolve) => {
+      client.onConnected = () => resolve();
+      client.start();
+    });
+
+    // Intercept the socket write to grab the routed frame.
+    const sock = (client as unknown as { socket: NodeJS.WritableStream }).socket;
+    const writes: string[] = [];
+    const origWrite = sock.write.bind(sock);
+    (sock as unknown as { write: (data: string) => boolean }).write = (data) => {
+      writes.push(data);
+      return origWrite(data);
+    };
+
+    try {
+      await client.sendChat({ sessionKey: 'ag-nando/_main', message: 'ping', runId: 'r-routed' });
+      await sleep(30);
+
+      const routed = writes
+        .map((w) => w.trim())
+        .map((w) => {
+          try { return JSON.parse(w); } catch { return null; }
+        })
+        .find((p) => p && p.text === 'ping');
+
+      expect(routed).toBeDefined();
+      expect(routed.to).toEqual({ channelType: 'cli', platformId: 'local-nando', threadId: null });
+      expect(routed.reply_to).toEqual({ channelType: 'cli', platformId: 'local', threadId: null });
+      expect(routed.sender).toBe('cli');
+      expect(routed.senderId).toBe('telegram:42');
+    } finally {
+      client.stop();
+      await sleep(20);
+    }
+  });
+
+  it('listAgents() uses constructor defaultAgentId when set', async () => {
+    const sockPath = path.join(TEST_DIR, 'cli.sock');
+    const client = new CliSocketChatClient(sockPath, { defaultAgentId: 'ag-tui-2' });
+    await new Promise<void>((resolve) => {
+      client.onConnected = () => resolve();
+      client.start();
+    });
+    try {
+      const list = await client.listAgents();
+      expect(list.defaultId).toBe('ag-tui-2');
+    } finally {
+      client.stop();
+      await sleep(20);
+    }
+  });
+
   it('chat envelope arriving without a pending sendChat is dropped', async () => {
     const client = await newConnectedClient();
     const events: TuiEvent[] = [];
