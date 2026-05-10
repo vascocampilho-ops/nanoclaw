@@ -1,0 +1,210 @@
+/**
+ * Integration tests for the CliSocketChatClient backend.
+ *
+ * Spins up the real cli channel adapter (same pattern as src/channels/cli.test.ts)
+ * over a tmp socket, then drives a CliSocketChatClient against it. Pins the
+ * Phase 2 behavior: listAgents/listSessions RPC mapping into TUI shapes, and
+ * sendChat → chat envelope → ChatEvent translation.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { CliSocketChatClient } from './cli-socket-chat.js';
+import type { TuiEvent } from './tui-backend.js';
+
+const TEST_DIR = '/tmp/nanoclaw-test-tui-backend';
+
+vi.mock('../../src/config.js', async () => {
+  const actual = await vi.importActual<typeof import('../../src/config.js')>('../../src/config.js');
+  return { ...actual, DATA_DIR: TEST_DIR };
+});
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+async function startCliAdapter(): Promise<void> {
+  await import('../../src/channels/cli.js');
+  const { initChannelAdapters } = await import('../../src/channels/channel-registry.js');
+  await initChannelAdapters(() => ({
+    onInbound: () => {},
+    onInboundEvent: () => {},
+    onMetadata: () => {},
+    onAction: () => {},
+  }));
+}
+
+async function seedDb(): Promise<void> {
+  const { initTestDb, runMigrations, createAgentGroup, createSession } = await import('../../src/db/index.js');
+  const db = initTestDb();
+  runMigrations(db);
+  const now = new Date().toISOString();
+  createAgentGroup({ id: 'ag-tui-1', name: 'Nando', folder: 'nando', agent_provider: null, created_at: now });
+  createAgentGroup({ id: 'ag-tui-2', name: 'Fitness', folder: 'fitness', agent_provider: null, created_at: now });
+  createSession({
+    id: 'sess-tui-1',
+    agent_group_id: 'ag-tui-1',
+    messaging_group_id: null,
+    thread_id: null,
+    agent_provider: null,
+    status: 'active',
+    container_status: 'idle',
+    last_active: now,
+    created_at: now,
+  });
+}
+
+async function newConnectedClient(): Promise<CliSocketChatClient> {
+  const sockPath = path.join(TEST_DIR, 'cli.sock');
+  const client = new CliSocketChatClient(sockPath);
+  await new Promise<void>((resolve) => {
+    client.onConnected = () => resolve();
+    client.start();
+  });
+  return client;
+}
+
+describe('CliSocketChatClient (Phase 2)', () => {
+  beforeEach(async () => {
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+    fs.mkdirSync(TEST_DIR, { recursive: true });
+    await seedDb();
+    await startCliAdapter();
+  });
+
+  afterEach(async () => {
+    const { teardownChannelAdapters } = await import('../../src/channels/channel-registry.js');
+    await teardownChannelAdapters();
+    const { closeDb } = await import('../../src/db/index.js');
+    closeDb();
+    if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
+  });
+
+  it('listAgents() shapes RPC result into TuiAgentsList', async () => {
+    const client = await newConnectedClient();
+    try {
+      const list = await client.listAgents();
+      expect(list.scope).toBe('global');
+      expect(list.mainKey).toBe('_main');
+      expect(list.defaultId).toMatch(/^ag-tui-/);
+      expect(list.agents.length).toBe(2);
+      expect(list.agents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'ag-tui-1', name: 'Nando' }),
+          expect.objectContaining({ id: 'ag-tui-2', name: 'Fitness' }),
+        ]),
+      );
+    } finally {
+      client.stop();
+    }
+  });
+
+  it('listSessions() shapes RPC result into TuiSessionList', async () => {
+    const client = await newConnectedClient();
+    try {
+      const list = await client.listSessions({ agentGroupId: 'ag-tui-1' });
+      expect(list.count).toBe(1);
+      expect(list.sessions[0].key).toBe('sess-tui-1');
+      expect(list.sessions[0].sessionId).toBe('sess-tui-1');
+    } finally {
+      client.stop();
+    }
+  });
+
+  it('listSessions() with no agentGroupId returns empty without RPC', async () => {
+    const client = await newConnectedClient();
+    try {
+      const list = await client.listSessions();
+      expect(list.count).toBe(0);
+      expect(list.sessions.length).toBe(0);
+    } finally {
+      client.stop();
+    }
+  });
+
+  it('rejects rpc when called before connect', async () => {
+    const sockPath = path.join(TEST_DIR, 'cli.sock');
+    const client = new CliSocketChatClient(sockPath);
+    await expect(client.listAgents()).rejects.toThrow(/not connected/);
+  });
+
+  it('rpc rejects when an unknown RPC is requested', async () => {
+    const client = await newConnectedClient();
+    try {
+      // Reach into the private rpc to exercise the rpc.error path.
+      await expect((client as unknown as { rpc: (n: string, a: object) => Promise<unknown> }).rpc('doesNotExist', {})).rejects.toThrow(/unknown rpc/);
+    } finally {
+      client.stop();
+    }
+  });
+
+  it('sendChat write triggers a chat envelope which surfaces as a ChatEvent', async () => {
+    const client = await newConnectedClient();
+    const events: TuiEvent[] = [];
+    client.onEvent = (evt) => {
+      events.push(evt);
+    };
+    try {
+      const { runId } = await client.sendChat({
+        sessionKey: 'ag-tui-1/_main',
+        message: 'ping',
+        runId: 'run-test-1',
+      });
+      expect(runId).toBe('run-test-1');
+      // Give the adapter time to claim the chat slot from our writer.
+      await sleep(50);
+
+      // Simulate a host-side reply. We invoke the adapter's deliver() directly,
+      // which writes a {event:'chat',payload:{text:'pong'}} envelope back to
+      // the connected client.
+      const { getChannelAdapter } = await import('../../src/channels/channel-registry.js');
+      const adapter = getChannelAdapter('cli');
+      expect(adapter).toBeDefined();
+      await adapter!.deliver('local', null, { kind: 'chat', content: { text: 'pong' } });
+      await sleep(80);
+
+      const chatEvts = events.filter((e) => e.event === 'chat');
+      expect(chatEvts.length).toBe(1);
+      const payload = chatEvts[0].payload as Record<string, unknown>;
+      expect(payload).toMatchObject({
+        sessionKey: 'ag-tui-1/_main',
+        runId: 'run-test-1',
+        state: 'final',
+        message: { content: 'pong' },
+      });
+    } finally {
+      client.stop();
+      await sleep(20);
+    }
+  });
+
+  it('chat envelope arriving without a pending sendChat is dropped', async () => {
+    const client = await newConnectedClient();
+    const events: TuiEvent[] = [];
+    client.onEvent = (evt) => {
+      events.push(evt);
+    };
+    try {
+      // Open a separate writer (admin-style routed frame) to claim the chat
+      // slot via plain text, then deliver. Our `client` never called sendChat,
+      // so no event should fire on its onEvent.
+      // Easier: just deliver — but deliver requires a connected client; ours
+      // counts. So we deliver and verify no event surfaces because lastSendChat
+      // is null.
+      const { getChannelAdapter } = await import('../../src/channels/channel-registry.js');
+      const adapter = getChannelAdapter('cli');
+      // Need to claim the chat slot first by sending a plain-text frame from
+      // some client. The TUI client itself is the only connected one here, so
+      // poke it via its private write method to claim the slot without using
+      // sendChat (which would set lastSendChat).
+      (client as unknown as { write: (o: unknown) => void }).write({ text: 'claim-no-track' });
+      await sleep(50);
+      await adapter!.deliver('local', null, { kind: 'chat', content: { text: 'unsolicited' } });
+      await sleep(50);
+      const chatEvts = events.filter((e) => e.event === 'chat');
+      expect(chatEvts.length).toBe(0);
+    } finally {
+      client.stop();
+      await sleep(20);
+    }
+  });
+});
