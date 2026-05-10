@@ -76,8 +76,16 @@ function main(): void {
       if (!line) continue;
       try {
         const msg = JSON.parse(line);
+        // Accept both envelope shapes: legacy {text} and the new {event,payload}.
+        // Only chat frames render to stdout; RPC results are ignored here.
+        let text: string | undefined;
         if (typeof msg.text === 'string') {
-          process.stdout.write(msg.text + '\n');
+          text = msg.text;
+        } else if (msg.event === 'chat' && typeof msg.payload?.text === 'string') {
+          text = msg.payload.text;
+        }
+        if (text !== undefined) {
+          process.stdout.write(text + '\n');
           firstReplySeen = true;
           if (hardTimer) {
             clearTimeout(hardTimer);

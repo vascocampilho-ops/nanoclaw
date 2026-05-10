@@ -127,7 +127,10 @@ function createAdapter(): ChannelAdapter {
       const text = extractText(message);
       if (text === null) return undefined;
       try {
-        client.write(JSON.stringify({ text }) + '\n');
+        // Envelope: {event, payload}. The TUI client distinguishes chat frames
+        // from RPC responses; legacy clients reading `msg.text` were updated in
+        // the same change (scripts/chat.ts).
+        client.write(JSON.stringify({ event: 'chat', payload: { text } }) + '\n');
       } catch (err) {
         log.warn('Failed to write to CLI client', { err });
       }
