@@ -1,10 +1,14 @@
 #!/bin/bash
 # Upstream-drift alert. Reports commits behind upstream/main via Telegram.
-# Designed to run twice a week from cron — silent if nothing changed since
-# last run, summarised by conventional-commit type when there's drift.
+# Designed to run daily from cron with a threshold gate — silent on quiet
+# days, alerts on release-day bursts.
 #
-# Cron (suggested): Wed + Sun at 09:00
-#   0 9 * * 3,0   /home/claude-agent/nanoclaw/scripts/check-upstream-drift.sh
+# Cron (suggested): every day at 09:00
+#   0 9 * * *   /home/claude-agent/nanoclaw/scripts/check-upstream-drift.sh
+#
+# Threshold gate: alert only when EITHER drift >= MIN_COMMITS (default 3)
+# OR oldest unmerged commit is >= MIN_DAYS old (default 3). Override via
+# .env: DRIFT_MIN_COMMITS=N, DRIFT_MIN_DAYS=N.
 #
 # Sends directly via Telegram bot API rather than going through the agent —
 # the alert is purely informational and shouldn't burn a container spawn.
@@ -46,6 +50,18 @@ log "drift check: behind=$BEHIND ahead=$AHEAD upstream=$UPSTREAM_BRANCH"
 
 if [ "$BEHIND" -eq 0 ]; then
   log "in sync — no alert"
+  exit 0
+fi
+
+MIN_COMMITS="${DRIFT_MIN_COMMITS:-3}"
+MIN_DAYS="${DRIFT_MIN_DAYS:-3}"
+
+OLDEST_TS=$(git log --reverse --pretty=format:'%at' "$BASE..upstream/$UPSTREAM_BRANCH" | head -1)
+NOW_TS=$(date +%s)
+AGE_DAYS=$(( (NOW_TS - OLDEST_TS) / 86400 ))
+
+if [ "$BEHIND" -lt "$MIN_COMMITS" ] && [ "$AGE_DAYS" -lt "$MIN_DAYS" ]; then
+  log "below threshold (behind=$BEHIND<$MIN_COMMITS, age=${AGE_DAYS}d<${MIN_DAYS}d) — no alert"
   exit 0
 fi
 
