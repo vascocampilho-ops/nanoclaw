@@ -115,6 +115,59 @@ Pre-envelope clients (none remaining in trunk) wrote `{"text": "..."}`
 with no event. New clients SHOULD reject untagged frames; existing
 clients (`scripts/chat.ts`) accept both shapes during the transition.
 
+## TUI client behavior
+
+`scripts/tui/cli-socket-chat.ts` (`CliSocketChatClient`) is the TUI's
+implementation of openclaw's `TuiBackend` against this protocol.
+
+**Connect.** `start()` opens a `net.connect(socketPath)` and fires
+`onConnected` on the socket's `'connect'` event. `'close'` and `'error'`
+both feed `onDisconnected` (the close handler is authoritative; the
+error handler only forwards a reason).
+
+**Chat send.** `sendChat({sessionKey, message, runId?})` writes a plain
+chat frame `{text: message}` and remembers the `(sessionKey, runId)`
+pair as the latest pending. Plain chat frames claim the chat slot via
+existing cli.ts semantics — that is what makes `deliver()` route
+replies back to this socket.
+
+**Chat receive.** Incoming `{event:'chat', payload:{text}}` envelopes
+are translated into a TuiEvent of the shape the openclaw event handler
+expects:
+
+```ts
+{
+  event: 'chat',
+  seq: <monotonic>,
+  payload: {
+    sessionKey: <last sendChat sessionKey>,
+    runId:     <last sendChat runId>,
+    state:     'final',
+    message:   { content: <text> },
+  }
+}
+```
+
+The `(sessionKey, runId)` are stamped from the most recent `sendChat`
+because cli.sock has no per-message correlation token. After emit, the
+slot is cleared — a second chat envelope without a fresh `sendChat` is
+dropped, on the assumption it is unsolicited.
+
+**Concurrency.** Concurrent `sendChat` calls are not supported (single
+slot). The TUI prevents this naturally via `state.pendingChatRunId` /
+`state.queuedMessages`.
+
+**RPC.** `listAgents` / `listSessions` go through the RPC envelope. A
+`Map<id, {resolve, reject}>` correlates responses; `rpc.error` rejects
+with the `payload.message` field. Calls before connect throw
+`"CliSocketChatClient: not connected"`.
+
+**Phase 3 hook.** Per-agent routing will need to send routed frames
+(with a `to` field). Routed frames today do **not** claim the chat
+slot, so adding an explicit claim primitive (e.g. `{op:'claim_chat'}`
+on the same socket, or implicit claim when `reply_to.channelType ===
+'cli'`) is a prerequisite. Pinned in this doc and in `cli-socket-chat.ts`.
+
 ## Stability and versioning
 
 This is a fork-local protocol today (no upstream consumers). Once the
