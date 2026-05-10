@@ -1,0 +1,3 @@
+// Adapted from openclaw/openclaw (MIT). Original: src/tui/setup-launch-env.ts
+export const TUI_SETUP_AUTH_SOURCE_ENV = "OPENCLAW_TUI_SETUP_AUTH_SOURCE";
+export const TUI_SETUP_AUTH_SOURCE_CONFIG = "config";
