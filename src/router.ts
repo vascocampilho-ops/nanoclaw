@@ -18,7 +18,7 @@
  * for policy refusals.
  */
 import { getChannelAdapter } from './channels/channel-registry.js';
-import { gateCommand } from './command-gate.js';
+import { gateCommand, isSessionResetCommand } from './command-gate.js';
 import { getAgentGroup } from './db/agent-groups.js';
 import { recordDroppedMessage } from './db/dropped-messages.js';
 import {
@@ -523,6 +523,18 @@ async function deliverToAgent(
       });
       log.info('Admin command denied by gate', { command: gate.command, userId, agentGroupId: agent.agent_group_id });
       return;
+    }
+    if (gate.action === 'pass' && isSessionResetCommand(event.message.content)) {
+      // /clear and /newsession are user-initiated session resets. Drop sticky
+      // session preferences (e.g. `/model` choice) so the next batch starts
+      // with no carry-over. The command itself still flows through to the
+      // SDK / agent unchanged.
+      const inDb = openInboundDb(session.agent_group_id, session.id);
+      try {
+        clearSessionPreference(inDb, MODEL_PREF_KEY);
+      } finally {
+        inDb.close();
+      }
     }
     if (gate.action === 'immediate') {
       let text: string;

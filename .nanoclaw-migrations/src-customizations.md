@@ -131,7 +131,22 @@ This file may not have a diff in `diffs/` if it didn't overlap with upstream. Ch
 
 ---
 
-## Feature 7: Dashboard pusher
+## Feature 6b: Session-reset commands clear sticky model
+
+**Intent:** `/clear` and `/newsession` should reset the sticky session preference set by `/model <name>`. Without this, a user who set `/model opus` once carries opus forward across every fresh session — surprising, since both commands are mentally "fresh start".
+
+**Files (modified):**
+- `src/command-gate.ts` — adds `SESSION_RESET_COMMANDS` set + `isSessionResetCommand()` helper
+- `src/router.ts` — when `gate.action === 'pass'` and the message is a reset command, call `clearSessionPreference(inDb, MODEL_PREF_KEY)` before queueing the message
+
+**Files (added):**
+- `src/command-gate.test.ts` — covers the new helper (plain text, JSON chat-sdk payload, case sensitivity, non-matches)
+
+**How to apply:**
+1. In `command-gate.ts`, add `SESSION_RESET_COMMANDS = new Set(['/clear', '/newsession'])` and export `isSessionResetCommand(content)` (parses chat-sdk JSON the same way `gateCommand` does).
+2. In `router.ts`, after the `gate.action === 'deny'` block and before the `'immediate'` block, add the conditional that opens `inDb` and calls `clearSessionPreference`. The command itself still flows through to the SDK / agent unchanged.
+
+**Why not handle in container:** The sticky pref lives in inbound.db's `session_preferences` table — the container reads it via `getSessionPreference` but doesn't own it. Host owns the writes (set + clear) for symmetry with `/model`.
 
 **Intent:** Pushes a periodic JSON snapshot (agent groups, sessions, token usage, context windows, 24h activity) to a monitoring dashboard.
 
