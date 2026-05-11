@@ -303,9 +303,22 @@ async function deliverMessage(
         )
         .get(session.agent_group_id, 'channel', mg.id);
       if (!row) {
-        throw new Error(
-          `unauthorized channel destination: ${session.agent_group_id} cannot send to ${mg.channel_type}/${mg.platform_id}`,
-        );
+        // Allow if the agent is replying to an address it received an
+        // inbound from in this session — the "reply_to" indirection case.
+        // CLI routed frames stamp the inbound with `reply_to` (often
+        // different from the routing target), so the agent's reply lands
+        // on a channel/platform that isn't in its agent_destinations list.
+        // That should always be allowed; refusing breaks `/clear` and any
+        // other path where the agent-runner writes outbound with the
+        // inbound's address (see container/agent-runner/src/poll-loop.ts).
+        const inboundOrigin = inDb
+          .prepare('SELECT 1 FROM messages_in WHERE channel_type = ? AND platform_id = ? LIMIT 1')
+          .get(msg.channel_type, msg.platform_id);
+        if (!inboundOrigin) {
+          throw new Error(
+            `unauthorized channel destination: ${session.agent_group_id} cannot send to ${mg.channel_type}/${mg.platform_id}`,
+          );
+        }
       }
     }
   }
