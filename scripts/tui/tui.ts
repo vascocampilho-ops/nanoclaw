@@ -28,8 +28,6 @@ import { normalizeLowercaseStringOrEmpty } from "./shared/string-coerce.js";
 import { getSlashCommands } from "./commands.js";
 import { ChatLog } from "./components/chat-log.js";
 import { CustomEditor } from "./components/custom-editor.js";
-import { EmbeddedTuiBackend } from "./embedded-backend.js";
-import { GatewayChatClient } from "./gateway-chat.js";
 import { editorTheme, theme } from "./theme/theme.js";
 import type { TuiBackend } from "./tui-backend.js";
 import { createCommandHandlers } from "./tui-command-handlers.js";
@@ -383,7 +381,11 @@ export function resolveCtrlCAction(params: {
 }
 
 export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
-  const isLocalMode = opts.local === true || opts.backend !== undefined;
+  // nanoclaw always runs with an injected backend; openclaw's
+  // gateway-vs-embedded distinction collapses to a constant for us.
+  // Kept as a named flag (rather than inlined `true`) so the various
+  // status-string branches read clearly when grepped.
+  const isLocalMode = true;
   const config = opts.config ?? getRuntimeConfig();
   const initialSessionInput = (opts.session ?? "").trim();
   let sessionScope: SessionScope = (config.session?.scope ?? "per-sender") as SessionScope;
@@ -421,7 +423,7 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
   let exitRequested = false;
   let exitResult: TuiResult = { exitReason: "exit" };
   let activityStatus = "idle";
-  let connectionStatus = isLocalMode ? "starting local runtime" : "connecting";
+  let connectionStatus = "connecting";
   let statusTimeout: NodeJS.Timeout | null = null;
   let statusTimer: NodeJS.Timeout | null = null;
   let statusStartedAt: number | null = null;
@@ -602,23 +604,17 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     localBtwRunIds.clear();
   };
 
-  const client: TuiBackend = opts.backend
-    ? opts.backend
-    : opts.local
-      ? new EmbeddedTuiBackend()
-      : await GatewayChatClient.connect({
-          url: opts.url,
-          token: opts.token,
-          password: opts.password,
-        });
-  const previousConsoleSubsystemFilter = isLocalMode
-    ? loggingState.consoleSubsystemFilter
-      ? [...loggingState.consoleSubsystemFilter]
-      : null
-    : null;
-  if (isLocalMode) {
-    setConsoleSubsystemFilter(["__openclaw_tui_quiet__"]);
+  // nanoclaw always passes opts.backend (a CliSocketChatClient). The
+  // openclaw EmbeddedTuiBackend / GatewayChatClient branches were removed
+  // in Phase 4 cleanup — they have no counterpart on this fork.
+  if (!opts.backend) {
+    throw new Error('runTui: opts.backend is required (nanoclaw uses CliSocketChatClient)');
   }
+  const client: TuiBackend = opts.backend;
+  const previousConsoleSubsystemFilter = loggingState.consoleSubsystemFilter
+    ? [...loggingState.consoleSubsystemFilter]
+    : null;
+  setConsoleSubsystemFilter(["__nanoclaw_tui_quiet__"]);
 
   const tui = new TUI(new ProcessTerminal());
   const dedupeBackspace = createBackspaceDeduper();
