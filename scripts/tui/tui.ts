@@ -864,16 +864,21 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
   const runAuthFlow: undefined = undefined;
 
   const updateFooter = () => {
-    const sessionKeyLabel = formatSessionKey(currentSessionKey);
-    const sessionLabel = sessionInfo.displayName
-      ? `${sessionKeyLabel} (${sessionInfo.displayName})`
-      : sessionKeyLabel;
+    // Footer's "session" field: prefer the real server-side sess-id from
+    // sessionInfo (populated by the sessionInfo RPC); fall back to the
+    // openclaw session-key only when it's something meaningful (not the
+    // placeholder "global" or "unknown" sentinels).
+    const realSessionId = currentSessionId ?? null;
+    const keyLabel = formatSessionKey(currentSessionKey);
+    const sessionLabel =
+      realSessionId ??
+      (keyLabel === "global" || keyLabel === "unknown" ? null : keyLabel);
     const agentLabel = formatAgentLabel(currentAgentId);
     const modelLabel = sessionInfo.model
       ? sessionInfo.modelProvider
         ? `${sessionInfo.modelProvider}/${sessionInfo.model}`
         : sessionInfo.model
-      : "unknown";
+      : null;
     // Token counts dropped: nanoclaw doesn't track per-session token usage
     // (no columns in session_state / messages_out), so formatTokens always
     // rendered "tokens ?". See PROTOCOL.md re: sessionInfo's future fields.
@@ -885,7 +890,7 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
       reasoning === "on" ? "reasoning" : reasoning === "stream" ? "reasoning:stream" : null;
     const footerParts = [
       `agent ${agentLabel}`,
-      `session ${sessionLabel}`,
+      sessionLabel ? `session ${sessionLabel}` : null,
       modelLabel,
       think !== "off" ? `think ${think}` : null,
       fast ? "fast" : null,

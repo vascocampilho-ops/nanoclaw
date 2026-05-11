@@ -326,7 +326,10 @@ export function createSessionActions(context: SessionActionContext) {
       const showTools = (state.sessionInfo.verboseLevel ?? "off") !== "off";
       chatLog.clearAll();
       btw.clear();
-      chatLog.addSystem(`session ${state.currentSessionKey}`);
+      // openclaw labelled the loaded history with the session-key string —
+      // for nanoclaw that string is the placeholder "global", which leaks
+      // openclaw vocabulary into the chat log on every launch. Drop the
+      // label entirely; the footer carries the real sess-id when known.
       for (const entry of record.messages ?? []) {
         if (!entry || typeof entry !== "object") {
           continue;
