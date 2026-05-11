@@ -3,5 +3,12 @@
 #
 # Per-window chat client that talks to the running NanoClaw host over
 # data/cli.sock. The v1 Python `claw` CLI lives next door at scripts/claw.
+#
+# Runs from any cwd: we resolve the script's own directory and cd to the
+# repo root before invoking pnpm. Without this, `pnpm exec` from an
+# unrelated cwd fails to find the workspace and errors out.
 set -euo pipefail
-exec pnpm exec tsx "$(dirname "$0")/tui/index.ts" "$@"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "$script_dir/.." && pwd)"
+cd "$repo_root"
+exec pnpm exec tsx "scripts/tui/index.ts" "$@"
