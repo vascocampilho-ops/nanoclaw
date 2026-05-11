@@ -119,7 +119,15 @@ function createAdapter(): ChannelAdapter {
     },
 
     async deliver(platformId, _threadId, message: OutboundMessage): Promise<string | undefined> {
-      if (platformId !== PLATFORM_ID) return undefined;
+      // The cli adapter is single-client by design — any cli/local* delivery
+      // goes to the connected chat client. Per-agent platform IDs like
+      // `local-<folder>` are routing aliases the host stamps on outbound
+      // rows when the inbound flowed through `cli/local-<folder>` (the
+      // per-agent mg auto-created by the TUI launcher); at the socket they
+      // all map to the same connected terminal. Other platform IDs (e.g.
+      // `vault-cron`, used by transient cron clients that disconnect after
+      // sending) are dropped silently — no live socket to write to.
+      if (platformId !== PLATFORM_ID && !platformId.startsWith('local-')) return undefined;
       if (!client) {
         // No live terminal — outbound row is already persisted, so this
         // isn't a data loss. User will see it on the next connect cycle

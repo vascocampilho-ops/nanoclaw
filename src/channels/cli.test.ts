@@ -109,6 +109,52 @@ describe('cli channel wire format', () => {
     a.end();
     b.end();
   });
+
+  it('deliver(local-<folder>, …) routes to the connected chat client', async () => {
+    await startCliAdapter();
+
+    const { getChannelAdapter } = await import('./channel-registry.js');
+
+    const client = await connectClient();
+    const lines = collectLines(client);
+
+    // Claim the chat slot via RPC (no plain-chat noise).
+    client.write(JSON.stringify({ rpc: 'claim_chat', id: 'rcl' }) + '\n');
+    await sleep(50);
+
+    const adapter = getChannelAdapter('cli');
+    expect(adapter).toBeDefined();
+    // Per-agent platform IDs are routing aliases — the cli socket is
+    // single-client, so they all reach the same terminal.
+    await adapter!.deliver('local-telegram_main', null, { kind: 'chat', content: { text: 'pong-routed' } });
+    await sleep(60);
+
+    const parsed = lines.map((l) => JSON.parse(l));
+    expect(parsed.some((p) => p.event === 'chat' && p.payload?.text === 'pong-routed')).toBe(true);
+
+    client.end();
+  });
+
+  it('deliver(vault-cron, …) is dropped (non-local platform ID)', async () => {
+    await startCliAdapter();
+
+    const { getChannelAdapter } = await import('./channel-registry.js');
+
+    const client = await connectClient();
+    const lines = collectLines(client);
+
+    client.write(JSON.stringify({ rpc: 'claim_chat', id: 'rcv' }) + '\n');
+    await sleep(50);
+
+    const adapter = getChannelAdapter('cli');
+    await adapter!.deliver('vault-cron', null, { kind: 'chat', content: { text: 'should-not-arrive' } });
+    await sleep(50);
+
+    const parsed = lines.map((l) => JSON.parse(l));
+    expect(parsed.some((p) => p.event === 'chat' && p.payload?.text === 'should-not-arrive')).toBe(false);
+
+    client.end();
+  });
 });
 
 describe('cli channel RPC', () => {

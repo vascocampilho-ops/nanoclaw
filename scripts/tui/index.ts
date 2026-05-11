@@ -49,5 +49,13 @@ const backend = new CliSocketChatClient(sockPath, {
   defaultAgentId: agent.id,
 });
 
-const result = await runTui({ backend, historyLimit: 200 });
+// Seed the TUI's session key with our resolved agent so the header reads
+// "agent <id> (<name>)" from the start. Without this, applyAgentsResult
+// (tui-session-actions.ts) falls back to `state.agents[0]?.id` (first
+// alphabetical — e.g. Chris), which masks the correct routing.
+const result = await runTui({
+  backend,
+  historyLimit: 200,
+  session: `${agent.id}::_main`,
+});
 process.exit(result?.exitReason === 'exit' ? 0 : 0);
