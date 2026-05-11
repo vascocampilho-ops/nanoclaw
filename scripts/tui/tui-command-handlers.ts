@@ -299,12 +299,46 @@ export function createCommandHandlers(context: CommandHandlerContext) {
         break;
       // Commands kept TUI-local because they don't have a host equivalent:
       case "agent":
-      case "agents":
-        // Phase 4.6 wires the in-TUI agent swap. Until then, switch via shell.
-        chatLog.addSystem(
-          "in-TUI agent switching is not implemented yet — exit (Ctrl+D) and run `nclaw <name>` instead",
-        );
+      case "agents": {
+        if (!args) {
+          // Without an arg, list available agents — the TUI's listAgents
+          // result already includes the friendly names.
+          const lines = state.agents.length
+            ? state.agents.map((a) => `  ${a.id}${a.name ? `  ${a.name}` : ''}`)
+            : ['(none — listAgents returned empty)'];
+          chatLog.addSystem(`agents:\n${lines.join('\n')}\nusage: /agent <name>`);
+          break;
+        }
+        try {
+          // Dynamic-import so the agent-resolve / auto-wire modules don't
+          // load on every TUI launch — only when the operator actually
+          // swaps. Keeps cold-launch latency unchanged.
+          const { resolveAgent } = await import('./agent-resolve.js');
+          const { ensureCliWiringForAgent } = await import('./auto-wire.js');
+          const ag = resolveAgent(args);
+          const mg = ensureCliWiringForAgent(ag);
+          const swap = (client as unknown as {
+            setTarget?: (o: {
+              target: { channelType: string; platformId: string; threadId: string | null };
+              defaultAgentId: string;
+            }) => void;
+          }).setTarget;
+          if (!swap) {
+            chatLog.addSystem('backend does not support agent swap');
+            break;
+          }
+          swap.call(client, {
+            target: { channelType: 'cli', platformId: mg.platform_id, threadId: null },
+            defaultAgentId: ag.id,
+          });
+          state.currentAgentId = normalizeAgentId(ag.id);
+          chatLog.addSystem(`agent set to ${ag.name} (${ag.folder})`);
+          tui.requestRender();
+        } catch (err) {
+          chatLog.addSystem(`/agent failed: ${String(err)}`);
+        }
         break;
+      }
       case "auth":
         chatLog.addSystem(
           "credentials are managed by OneCLI — visit http://localhost:10254 or run `onecli --help`",

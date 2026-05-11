@@ -66,8 +66,25 @@ export class CliSocketChatClient implements TuiBackend {
 
   constructor(socketPath: string, opts: CliSocketChatOptions = {}) {
     this.socketPath = socketPath;
-    this.opts = opts;
+    this.opts = { ...opts };
     this.connection = { url: `unix://${socketPath}` };
+  }
+
+  /**
+   * Swap the routed-frame destination mid-session. Used by the TUI's
+   * `/agent <name>` slash command to re-aim the open connection at a
+   * different agent without restarting the process. Clears `lastSendChat`
+   * because any in-flight chat reply belongs to the previous target.
+   *
+   * The `claim_chat` slot doesn't need to be re-claimed — we still own
+   * it on the same socket. Subsequent `sendChat` calls will write
+   * routed frames pointing at the new `target`.
+   */
+  setTarget(opts: { target?: RouteTarget; senderId?: string; defaultAgentId?: string }): void {
+    if (opts.target !== undefined) this.opts.target = opts.target;
+    if (opts.senderId !== undefined) this.opts.senderId = opts.senderId;
+    if (opts.defaultAgentId !== undefined) this.opts.defaultAgentId = opts.defaultAgentId;
+    this.lastSendChat = null;
   }
 
   start(): void {
