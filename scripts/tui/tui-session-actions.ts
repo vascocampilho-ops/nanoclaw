@@ -85,14 +85,23 @@ export function createSessionActions(context: SessionActionContext) {
         agentNames.set(agent.id, agent.name);
       }
     }
+    // Agent precedence:
+    //   1. initialSessionInput's agent (rare — set by openclaw embedded mode)
+    //   2. backend.listAgents() result.defaultId (nanoclaw's `nclaw <name>`
+    //      seeds this from CliSocketChatOptions.defaultAgentId)
+    //   3. first agent alphabetically (last-resort fallback)
+    // The original openclaw order skipped (2) — it always fell to (3) when
+    // there was an agent list — which is why `nclaw nando` rendered the
+    // wrong agent ("Chris" — first alphabetical) in the header. Preferring
+    // defaultId is correct for any backend that knows which agent it's
+    // targeting at construction time.
+    const normalizedDefault = normalizeAgentId(result.defaultId);
     if (!state.initialSessionApplied) {
-      if (initialSessionAgentId) {
-        if (state.agents.some((agent) => agent.id === initialSessionAgentId)) {
-          state.currentAgentId = initialSessionAgentId;
-        }
+      if (initialSessionAgentId && state.agents.some((agent) => agent.id === initialSessionAgentId)) {
+        state.currentAgentId = initialSessionAgentId;
       } else if (!state.agents.some((agent) => agent.id === state.currentAgentId)) {
         state.currentAgentId =
-          state.agents[0]?.id ?? normalizeAgentId(result.defaultId ?? state.currentAgentId);
+          normalizedDefault || state.agents[0]?.id || state.currentAgentId;
       }
       const nextSessionKey = resolveSessionKey(initialSessionInput);
       if (nextSessionKey !== state.currentSessionKey) {
@@ -101,7 +110,7 @@ export function createSessionActions(context: SessionActionContext) {
       state.initialSessionApplied = true;
     } else if (!state.agents.some((agent) => agent.id === state.currentAgentId)) {
       state.currentAgentId =
-        state.agents[0]?.id ?? normalizeAgentId(result.defaultId ?? state.currentAgentId);
+        normalizedDefault || state.agents[0]?.id || state.currentAgentId;
     }
     updateHeader();
     updateFooter();
