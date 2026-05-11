@@ -29,7 +29,6 @@ import type { CliSessionInfo } from "./cli-socket-chat.js";
 import type { TuiBackend } from "./tui-backend.js";
 import { createCommandHandlers } from "./tui-command-handlers.js";
 import { createEventHandlers } from "./tui-event-handlers.js";
-import { formatTokens } from "./tui-formatters.js";
 import {
   buildTuiLastSessionScopeKey,
   readTuiLastSessionKey,
@@ -659,14 +658,14 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
   };
 
   const updateHeader = () => {
-    const sessionLabel = formatSessionKey(currentSessionKey);
     const agentLabel = formatAgentLabel(currentAgentId);
     const title = opts.title ?? "nanoclaw tui";
-    header.setText(
-      theme.header(
-        `${title} - ${client.connection.url} - agent ${agentLabel} - session ${sessionLabel}`,
-      ),
-    );
+    // The openclaw `session <key>` segment was an openclaw scope label
+    // (per-sender vs global) — nanoclaw has neither concept, so it
+    // rendered the literal "global" with no signal. Dropped from the
+    // header; the footer still surfaces the real `sess-…` id via the
+    // sessionInfo RPC.
+    header.setText(theme.header(`${title} - ${client.connection.url} - agent ${agentLabel}`));
   };
 
   const busyStates = new Set(["sending", "waiting", "streaming", "running"]);
@@ -875,7 +874,9 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
         ? `${sessionInfo.modelProvider}/${sessionInfo.model}`
         : sessionInfo.model
       : "unknown";
-    const tokens = formatTokens(sessionInfo.totalTokens ?? null, sessionInfo.contextTokens ?? null);
+    // Token counts dropped: nanoclaw doesn't track per-session token usage
+    // (no columns in session_state / messages_out), so formatTokens always
+    // rendered "tokens ?". See PROTOCOL.md re: sessionInfo's future fields.
     const think = sessionInfo.thinkingLevel ?? "off";
     const fast = sessionInfo.fastMode === true;
     const verbose = sessionInfo.verboseLevel ?? "off";
@@ -890,7 +891,6 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
       fast ? "fast" : null,
       verbose !== "off" ? `verbose ${verbose}` : null,
       reasoningLabel,
-      tokens,
     ].filter(Boolean);
     footer.setText(theme.dim(footerParts.join(" | ")));
   };
