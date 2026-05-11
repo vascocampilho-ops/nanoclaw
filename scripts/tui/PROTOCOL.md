@@ -69,11 +69,12 @@ same outbound stream.
 
 Available commands:
 
-| Command        | Args                       | Returns                                              |
-|----------------|----------------------------|------------------------------------------------------|
-| `claim_chat`   | —                          | `{ok: true}` (always; idempotent)                    |
-| `listAgents`   | —                          | `Array<{id, name, folder}>` (alphabetical by name)   |
-| `listSessions` | `agentGroupId: string`     | `Array<Session>` (recent first by `last_active`)     |
+| Command        | Args                                              | Returns                                              |
+|----------------|---------------------------------------------------|------------------------------------------------------|
+| `claim_chat`   | —                                                 | `{ok: true}` (always; idempotent)                    |
+| `listAgents`   | —                                                 | `Array<{id, name, folder}>` (alphabetical by name)   |
+| `listSessions` | `agentGroupId: string`                            | `Array<Session>` (recent first by `last_active`)     |
+| `sessionInfo`  | `agentGroupId: string, sessionId?: string`        | `{sessionId, model, agentProvider, lastActive}`      |
 
 `claim_chat` is the explicit slot-claim primitive used by TUI clients
 that want to hold the chat slot while sending routed frames. Plain
@@ -81,6 +82,29 @@ chat frames already claim implicitly; `claim_chat` makes the claim
 silent (no fake user message) and runs the same supersede dance as
 plain chat — a previously connected chat client receives
 `{"text":"[superseded by a newer client]"}` and is closed.
+
+`sessionInfo` returns metadata the TUI footer renders. When
+`sessionId` is omitted (or doesn't belong to the agent group), the
+host picks the most recent session in the `sessions` table for
+`agentGroupId`. All response fields can be `null`:
+
+```json
+{
+  "sessionId":     "sess-...",            // null when no session exists yet
+  "model":         "claude-sonnet-4-6",   // from container_configs.model
+  "agentProvider": "claude",              // session-level if set, else container_configs.provider
+  "lastActive":    "2026-05-11T08:40:28.830Z"
+}
+```
+
+**Token counts deliberately not returned.** The host does not track
+per-session input/output/total token usage anywhere today —
+`outbound.db.session_state` only carries provider continuation IDs
+(`continuation:<provider>`, legacy `sdk_session_id`), and
+`messages_out` has no token columns. The fields `contextTokens`,
+`inputTokens`, `outputTokens`, and `totalTokens` are reserved for a
+future host-side accounting addition; until then the TUI renders the
+tokens field blank rather than faking values.
 
 Future commands intended (not yet implemented): `listModels`,
 `patchSession`, `resetSession`.

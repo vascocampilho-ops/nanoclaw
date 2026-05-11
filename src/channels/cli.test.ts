@@ -233,6 +233,88 @@ describe('cli channel RPC', () => {
     client.end();
   });
 
+  it('sessionInfo RPC returns sessionId/model/lastActive for the latest session', async () => {
+    const { createContainerConfig } = await import('../db/index.js');
+    const cfgNow = new Date().toISOString();
+    createContainerConfig({
+      agent_group_id: 'ag-rpc-1',
+      provider: 'claude',
+      model: 'claude-sonnet-4-6',
+      effort: null,
+      image_tag: null,
+      assistant_name: null,
+      max_messages_per_prompt: null,
+      skills: '"all"',
+      mcp_servers: '{}',
+      packages_apt: '[]',
+      packages_npm: '[]',
+      additional_mounts: '[]',
+      cli_scope: 'group',
+      updated_at: cfgNow,
+    });
+
+    await startCliAdapter();
+
+    const client = await connectClient();
+    const lines = collectLines(client);
+
+    client.write(JSON.stringify({ rpc: 'sessionInfo', id: 'rsi', agentGroupId: 'ag-rpc-1' }) + '\n');
+    await sleep(80);
+
+    const reply = lines.map((l) => JSON.parse(l)).find((p) => p.id === 'rsi');
+    expect(reply).toBeDefined();
+    expect(reply.event).toBe('rpc.result');
+    expect(reply.payload).toEqual(
+      expect.objectContaining({
+        sessionId: 'sess-rpc-1',
+        model: 'claude-sonnet-4-6',
+        agentProvider: 'claude',
+        lastActive: expect.any(String),
+      }),
+    );
+
+    client.end();
+  });
+
+  it('sessionInfo RPC returns null fields when agent group has no sessions', async () => {
+    await startCliAdapter();
+
+    const client = await connectClient();
+    const lines = collectLines(client);
+
+    client.write(JSON.stringify({ rpc: 'sessionInfo', id: 'rsi2', agentGroupId: 'ag-rpc-2' }) + '\n');
+    await sleep(80);
+
+    const reply = lines.map((l) => JSON.parse(l)).find((p) => p.id === 'rsi2');
+    expect(reply).toBeDefined();
+    expect(reply.event).toBe('rpc.result');
+    expect(reply.payload).toEqual(
+      expect.objectContaining({
+        sessionId: null,
+        lastActive: null,
+      }),
+    );
+
+    client.end();
+  });
+
+  it('sessionInfo RPC errors when agentGroupId is missing', async () => {
+    await startCliAdapter();
+
+    const client = await connectClient();
+    const lines = collectLines(client);
+
+    client.write(JSON.stringify({ rpc: 'sessionInfo', id: 'rsi3' }) + '\n');
+    await sleep(80);
+
+    const reply = lines.map((l) => JSON.parse(l)).find((p) => p.id === 'rsi3');
+    expect(reply).toBeDefined();
+    expect(reply.event).toBe('rpc.error');
+    expect(typeof reply.payload?.message).toBe('string');
+
+    client.end();
+  });
+
   it('claim_chat RPC claims the chat slot so deliver() reaches a TUI client', async () => {
     await startCliAdapter();
 

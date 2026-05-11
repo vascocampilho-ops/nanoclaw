@@ -39,7 +39,8 @@ import path from 'path';
 
 import { DATA_DIR } from '../config.js';
 import { getAllAgentGroups } from '../db/agent-groups.js';
-import { getSessionsByAgentGroup } from '../db/sessions.js';
+import { getContainerConfig } from '../db/container-configs.js';
+import { getSession, getSessionsByAgentGroup } from '../db/sessions.js';
 import { log } from '../log.js';
 import type { ChannelAdapter, ChannelSetup, DeliveryAddress, InboundEvent, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
@@ -305,6 +306,37 @@ function createAdapter(): ChannelAdapter {
           const bKey = b.last_active ?? b.created_at;
           return bKey.localeCompare(aKey);
         });
+      }
+      case 'sessionInfo': {
+        // Surfaces metadata the TUI footer wants to render. The host does not
+        // track per-session token usage anywhere today (session_state in
+        // outbound.db only carries provider continuations; messages_out has
+        // no token columns), so contextTokens / inputTokens / outputTokens /
+        // totalTokens are documented as future fields in PROTOCOL.md and not
+        // returned here. Better to render a blank tokens field than to fake
+        // one.
+        const agentGroupId = payload.agentGroupId;
+        if (typeof agentGroupId !== 'string' || agentGroupId.length === 0) {
+          throw new Error('sessionInfo requires agentGroupId (string)');
+        }
+        const sessionIdHint = typeof payload.sessionId === 'string' ? payload.sessionId : null;
+        let session = sessionIdHint ? getSession(sessionIdHint) : undefined;
+        if (!session || session.agent_group_id !== agentGroupId) {
+          // Fall back to the most recent session for this agent group.
+          const sessions = getSessionsByAgentGroup(agentGroupId).sort((a, b) => {
+            const aKey = a.last_active ?? a.created_at;
+            const bKey = b.last_active ?? b.created_at;
+            return bKey.localeCompare(aKey);
+          });
+          session = sessions[0];
+        }
+        const cfg = getContainerConfig(agentGroupId);
+        return {
+          sessionId: session?.id ?? null,
+          model: cfg?.model ?? null,
+          agentProvider: session?.agent_provider ?? cfg?.provider ?? null,
+          lastActive: session?.last_active ?? null,
+        };
       }
       default:
         throw new Error(`unknown rpc: ${name}`);
