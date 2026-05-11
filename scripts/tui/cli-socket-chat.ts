@@ -29,6 +29,13 @@ type RawSession = {
   created_at?: string;
 };
 
+export type CliSessionInfo = {
+  sessionId: string | null;
+  model: string | null;
+  agentProvider: string | null;
+  lastActive: string | null;
+};
+
 export interface RouteTarget {
   channelType: string;
   platformId: string;
@@ -189,6 +196,29 @@ export class CliSocketChatClient implements TuiBackend {
       mainKey: '_main',
       scope: 'global',
       agents: raw.map((g) => ({ id: g.id, name: g.name })),
+    };
+  }
+
+  /**
+   * Read sessionInfo for an agent group (and optionally a specific session)
+   * over the cli.sock RPC. Token-count fields are deliberately absent — see
+   * scripts/tui/PROTOCOL.md for the rationale (host does not track them
+   * today). Returns null fields when the agent group has no sessions yet.
+   */
+  async sessionInfo(opts: {
+    agentGroupId: string;
+    sessionId?: string | null;
+  }): Promise<CliSessionInfo> {
+    const args: Record<string, unknown> = { agentGroupId: opts.agentGroupId };
+    if (opts.sessionId) {
+      args.sessionId = opts.sessionId;
+    }
+    const raw = (await this.rpc('sessionInfo', args)) as Partial<CliSessionInfo> | null;
+    return {
+      sessionId: raw?.sessionId ?? null,
+      model: raw?.model ?? null,
+      agentProvider: raw?.agentProvider ?? null,
+      lastActive: raw?.lastActive ?? null,
     };
   }
 

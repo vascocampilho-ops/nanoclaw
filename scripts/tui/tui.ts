@@ -25,6 +25,7 @@ import { getSlashCommands } from "./commands.js";
 import { ChatLog } from "./components/chat-log.js";
 import { CustomEditor } from "./components/custom-editor.js";
 import { editorTheme, theme } from "./theme/theme.js";
+import type { CliSessionInfo } from "./cli-socket-chat.js";
 import type { TuiBackend } from "./tui-backend.js";
 import { createCommandHandlers } from "./tui-command-handlers.js";
 import { createEventHandlers } from "./tui-event-handlers.js";
@@ -1118,6 +1119,94 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     }
   };
 
+  // ── Footer poller (sessionInfo RPC) ──────────────────────────────────
+  // Periodic refresh of model + agentProvider + sessionId so the footer
+  // renders real values instead of "unknown | tokens ?". The host does not
+  // track per-session token usage today, so this currently only fills
+  // model/agentProvider — tokens stay unknown (formatTokens renders that
+  // as "tokens ?", deliberately, per PROTOCOL.md). Polls while connected
+  // only; backs off to 30s after an RPC error so a transient host hiccup
+  // doesn't tight-loop the socket.
+  const SESSION_INFO_POLL_MS = 5000;
+  const SESSION_INFO_BACKOFF_MS = 30000;
+  type SessionInfoCapableClient = TuiBackend & {
+    sessionInfo?: (opts: {
+      agentGroupId: string;
+      sessionId?: string | null;
+    }) => Promise<CliSessionInfo>;
+  };
+  const sessionInfoClient = client as SessionInfoCapableClient;
+  let sessionInfoTimer: NodeJS.Timeout | null = null;
+  let sessionInfoInflight = false;
+  const stopSessionInfoPoll = () => {
+    if (sessionInfoTimer) {
+      clearTimeout(sessionInfoTimer);
+      sessionInfoTimer = null;
+    }
+  };
+  const scheduleNextSessionInfoPoll = (delayMs: number) => {
+    stopSessionInfoPoll();
+    if (!isConnected || exitRequested) {
+      return;
+    }
+    sessionInfoTimer = setTimeout(() => {
+      sessionInfoTimer = null;
+      void runSessionInfoPoll();
+    }, delayMs);
+  };
+  const applyCliSessionInfo = (info: CliSessionInfo) => {
+    const next = { ...sessionInfo };
+    let changed = false;
+    if (info.model && info.model !== next.model) {
+      next.model = info.model;
+      changed = true;
+    }
+    if (info.agentProvider && info.agentProvider !== next.modelProvider) {
+      next.modelProvider = info.agentProvider;
+      changed = true;
+    }
+    if (info.sessionId && info.sessionId !== currentSessionId) {
+      currentSessionId = info.sessionId;
+    }
+    if (changed) {
+      sessionInfo = next;
+      updateFooter();
+      tui.requestRender();
+    }
+  };
+  const runSessionInfoPoll = async () => {
+    if (sessionInfoInflight || !isConnected || exitRequested) {
+      return;
+    }
+    if (typeof sessionInfoClient.sessionInfo !== "function") {
+      // Backend doesn't support the RPC (older client). Don't reschedule —
+      // the footer will keep its initial unknown/blank state, which matches
+      // what we'd render anyway.
+      return;
+    }
+    if (!currentAgentId) {
+      scheduleNextSessionInfoPoll(SESSION_INFO_POLL_MS);
+      return;
+    }
+    sessionInfoInflight = true;
+    try {
+      const info = await sessionInfoClient.sessionInfo({
+        agentGroupId: currentAgentId,
+        sessionId: currentSessionId,
+      });
+      applyCliSessionInfo(info);
+      scheduleNextSessionInfoPoll(SESSION_INFO_POLL_MS);
+    } catch {
+      // Back off on errors so a host hiccup doesn't tight-loop. The TUI
+      // intentionally swallows the error rather than surfacing it in the
+      // chat log — the footer just keeps stale-or-blank values until the
+      // next successful poll.
+      scheduleNextSessionInfoPoll(SESSION_INFO_BACKOFF_MS);
+    } finally {
+      sessionInfoInflight = false;
+    }
+  };
+
   client.onConnected = () => {
     isConnected = true;
     pairingHintShown = false;
@@ -1143,6 +1232,9 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
       }
       updateFooter();
       tui.requestRender();
+      // Kick off the footer poll. First tick runs immediately, subsequent
+      // ones every SESSION_INFO_POLL_MS until disconnect.
+      void runSessionInfoPoll();
     })().catch((err) => {
       chatLog.addSystem(`startup failed: ${String(err)}`);
       setConnectionStatus("startup failed", 5000);
@@ -1154,6 +1246,7 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
     isConnected = false;
     wasDisconnected = true;
     historyLoaded = false;
+    stopSessionInfoPoll();
     pauseStreamingWatchdog();
     const disconnectState = isLocalMode
       ? {

@@ -104,12 +104,18 @@ for the phased implementation history.
 
 ## Known limitations (Phase 4 backlog)
 
-- `/agent <name>` and `/agents` slash commands intercept inside the TUI
-  but don't swap the active agent yet. Workaround: `Ctrl+D`, then
-  `nclaw <other-agent>`.
-- No session resume: each launch starts a fresh session. The agent
-  remembers via `CLAUDE.local.md`, but the TUI scrollback is empty.
-- Token counts, model name, and session id in the footer show as `?`.
+- ~~`/agent <name>` and `/agents` slash commands intercept inside the
+  TUI but don't swap the active agent yet.~~ Fixed in Phase 4.6 — in-TUI
+  `/agent <name>` swap.
+- ~~No session resume: each launch starts a fresh session.~~ Fixed in
+  Phase 4.7 — `~/.nanoclaw/state/tui/last-session.json` stores the
+  last `(sessionKey, sessionId)` per agent group and `nclaw <agent>`
+  reads it on launch. Scrollback itself is still empty (the host has
+  no chat-history RPC; the agent still recalls via `CLAUDE.local.md`).
+- ~~Model name and session id in the footer show as `?`.~~ Fixed in
+  Phase 4.7 — the new `sessionInfo` RPC populates them. **Token counts
+  remain `?`:** the host doesn't track per-session input/output/total
+  token usage anywhere today. See PROTOCOL.md for the rationale.
 - Socket-drop reconnection is passive — surface a status, but no auto-retry.
 
 See the Phase 4 task list in
