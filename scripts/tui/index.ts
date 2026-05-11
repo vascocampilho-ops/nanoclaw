@@ -13,6 +13,7 @@ import { runMigrations } from '../../src/db/migrations/index.js';
 import { ensureCliWiringForAgent } from './auto-wire.js';
 import { resolveAgent, resolveOwnerSenderId } from './agent-resolve.js';
 import { CliSocketChatClient } from './cli-socket-chat.js';
+import { readLastSessionForAgentGroup } from './tui-last-session.js';
 import { runTui } from './tui.js';
 import { getAllAgentGroups } from '../../src/db/agent-groups.js';
 
@@ -49,5 +50,12 @@ const backend = new CliSocketChatClient(sockPath, {
   defaultAgentId: agent.id,
 });
 
-const result = await runTui({ backend, historyLimit: 200 });
+// Best-effort resume: if ~/.nanoclaw/state/tui/last-session.json holds a
+// session for this agent group, hand it to runTui so the TUI header and
+// session label match what we last wrote on sendChat. A missing/corrupt
+// file → null, and the TUI starts blank (its default for this agent).
+const remembered = await readLastSessionForAgentGroup({ agentGroupId: agent.id });
+const sessionHint = remembered?.sessionKey;
+
+const result = await runTui({ backend, historyLimit: 200, session: sessionHint });
 process.exit(result?.exitReason === 'exit' ? 0 : 0);

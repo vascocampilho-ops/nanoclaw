@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { Component, SelectItem, TUI } from "@mariozechner/pi-tui";
 import { modelKey } from "./agents/model-ref-shared.js";
+import { writeLastSessionForAgentGroup } from "./tui-last-session.js";
 import { normalizeGroupActivation } from "./auto-reply/group-activation.js";
 import {
   formatThinkingLevels,
@@ -399,6 +400,16 @@ export function createCommandHandlers(context: CommandHandlerContext) {
         timeoutMs: opts.timeoutMs,
         runId,
       });
+      // Persist last-used session per agent group so a future `nclaw <agent>`
+      // launch can resume against the same session label. Best-effort —
+      // failures here must never break the send path.
+      if (state.currentAgentId) {
+        void writeLastSessionForAgentGroup({
+          agentGroupId: state.currentAgentId,
+          sessionKey: state.currentSessionKey,
+          sessionId: state.currentSessionId,
+        }).catch(() => undefined);
+      }
       if (!isBtw) {
         state.pendingChatRunId = runId;
         setActivityStatus("waiting");

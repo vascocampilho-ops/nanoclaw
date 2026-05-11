@@ -126,3 +126,102 @@ export function resolveRememberedTuiSessionKey(params: {
   });
   return match?.key ?? null;
 }
+
+// ── nanoclaw-specific: per-agent-group last-session resume ──
+//
+// Separate, simpler scheme than openclaw's scope-keyed flow above.
+// Keyed by agent_group_id so `nclaw <name>` can resume the same session
+// on relaunch without going through the in-TUI restoreRememberedSession
+// dance. Lives in the same `last-session.json` file under a top-level
+// "byAgentGroup" namespace so it doesn't collide with the hash-keyed
+// records the openclaw flow writes alongside it.
+//
+// Both readers tolerate a missing or corrupt file by returning an empty
+// store / null; the write path always recreates the file with mode 0600.
+
+const BY_AGENT_GROUP_NAMESPACE = "byAgentGroup";
+
+export type LastSessionByAgentGroup = {
+  sessionKey: string;
+  sessionId?: string | null;
+  lastActive: string;
+};
+
+type LastSessionByAgentGroupStore = Record<string, LastSessionByAgentGroup>;
+
+type StoreWithNamespace = LastSessionStore & {
+  [BY_AGENT_GROUP_NAMESPACE]?: LastSessionByAgentGroupStore;
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function readByAgentGroupStore(filePath: string): Promise<LastSessionByAgentGroupStore> {
+  const root = (await readStore(filePath)) as StoreWithNamespace;
+  const ns = root[BY_AGENT_GROUP_NAMESPACE];
+  if (!isPlainObject(ns)) {
+    return {};
+  }
+  return ns as LastSessionByAgentGroupStore;
+}
+
+export async function readLastSessionForAgentGroup(params: {
+  agentGroupId: string;
+  stateDir?: string;
+}): Promise<LastSessionByAgentGroup | null> {
+  const id = params.agentGroupId.trim();
+  if (!id) {
+    return null;
+  }
+  try {
+    const ns = await readByAgentGroupStore(resolveTuiLastSessionStatePath(params.stateDir));
+    const entry = ns[id];
+    if (!entry || typeof entry.sessionKey !== "string" || !entry.sessionKey.trim()) {
+      return null;
+    }
+    return {
+      sessionKey: entry.sessionKey.trim(),
+      sessionId: typeof entry.sessionId === "string" ? entry.sessionId : null,
+      lastActive: typeof entry.lastActive === "string" ? entry.lastActive : "",
+    };
+  } catch (err) {
+    try {
+      process.stderr.write(
+        `nanoclaw tui: failed to read last-session.json: ${String(err)}\n`,
+      );
+    } catch {
+      // best-effort logging only
+    }
+    return null;
+  }
+}
+
+export async function writeLastSessionForAgentGroup(params: {
+  agentGroupId: string;
+  sessionKey: string;
+  sessionId?: string | null;
+  stateDir?: string;
+}): Promise<void> {
+  const id = params.agentGroupId.trim();
+  const sessionKey = params.sessionKey.trim();
+  if (!id || !sessionKey || sessionKey === "unknown" || isHeartbeatSessionKey(sessionKey)) {
+    return;
+  }
+  const filePath = resolveTuiLastSessionStatePath(params.stateDir);
+  // Read the whole store (both schemes share the file) so we don't clobber
+  // the scope-keyed records openclaw's flow may have written.
+  const root = (await readStore(filePath)) as StoreWithNamespace;
+  const ns: LastSessionByAgentGroupStore = isPlainObject(root[BY_AGENT_GROUP_NAMESPACE])
+    ? (root[BY_AGENT_GROUP_NAMESPACE] as LastSessionByAgentGroupStore)
+    : {};
+  ns[id] = {
+    sessionKey,
+    sessionId: params.sessionId ?? null,
+    lastActive: new Date().toISOString(),
+  };
+  const next: StoreWithNamespace = { ...root, [BY_AGENT_GROUP_NAMESPACE]: ns };
+  await privateFileStore(path.dirname(filePath)).writeJson(path.basename(filePath), next, {
+    trailingNewline: true,
+  });
+}
