@@ -1016,6 +1016,7 @@ export async function runTui(opts: RunTuiOptions): Promise<TuiResult> {
       abortActive,
       setActivityStatus,
       formatSessionKey,
+      updateFooter,
       noteLocalRunId,
       noteLocalBtwRunId,
       forgetLocalRunId,

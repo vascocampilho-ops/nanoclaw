@@ -50,6 +50,7 @@ type CommandHandlerContext = {
   abortActive: () => Promise<void>;
   setActivityStatus: (text: string) => void;
   formatSessionKey: (key: string) => string;
+  updateFooter: () => void;
   applySessionInfoFromPatch: (result: SessionsPatchResult) => void;
   noteLocalRunId?: (runId: string) => void;
   noteLocalBtwRunId?: (runId: string) => void;
@@ -82,6 +83,7 @@ export function createCommandHandlers(context: CommandHandlerContext) {
     abortActive,
     setActivityStatus,
     formatSessionKey,
+    updateFooter,
     applySessionInfoFromPatch,
     noteLocalBtwRunId,
     forgetLocalRunId,
@@ -333,6 +335,19 @@ export function createCommandHandlers(context: CommandHandlerContext) {
             defaultAgentId: ag.id,
           });
           state.currentAgentId = normalizeAgentId(ag.id);
+          // Wipe per-agent state so the footer doesn't keep showing the
+          // previous agent's session id / model. The sessionInfo poller
+          // will refill these on its next tick; in the meantime the
+          // footer renders nothing for those fields (modelLabel/session
+          // are omitted when null).
+          state.currentSessionId = null;
+          state.sessionInfo.model = undefined;
+          state.sessionInfo.modelProvider = undefined;
+          state.sessionInfo.contextTokens = null;
+          state.sessionInfo.inputTokens = null;
+          state.sessionInfo.outputTokens = null;
+          state.sessionInfo.totalTokens = null;
+          updateFooter();
           chatLog.addSystem(`agent set to ${ag.name} (${ag.folder})`);
           tui.requestRender();
         } catch (err) {
