@@ -2,7 +2,7 @@ import { getConfig } from './config.js';
 import { scoreComplexity } from './complexity.js';
 import { findByName, getAllDestinations, type DestinationEntry } from './destinations.js';
 import { getPendingMessages, markProcessing, markCompleted, type MessageInRow } from './db/messages-in.js';
-import { writeMessageOut } from './db/messages-out.js';
+import { getMaxOutboundSeq, writeMessageOut } from './db/messages-out.js';
 import { getInboundDb, touchHeartbeat, clearStaleProcessingAcks } from './db/connection.js';
 import { clearContinuation, migrateLegacyContinuation, setContinuation } from './db/session-state.js';
 import { getSessionPreference, MODEL_PREF_KEY } from './db/session-prefs.js';
@@ -271,6 +271,39 @@ export function resolveStickyModel(messages: MessageInRow[]): string | undefined
   return getSessionPreference(MODEL_PREF_KEY);
 }
 
+export type EmptyResultAction = 'dispatch-text' | 'noop' | 'nudge' | 'fallback';
+
+/**
+ * Decide what to do with a provider `result` event.
+ *
+ * Background: Opus occasionally returns an empty completion. Before this
+ * decider existed, an empty result silently marked the batch completed and
+ * wrote nothing to messages_out — the user's client kept showing the typing
+ * spinner until they gave up. The MCP-send path (`send_message`, etc.)
+ * complicates things: an empty *final* result is legitimate if the agent
+ * already replied mid-turn via tool calls.
+ *
+ * Decision:
+ *   - text is non-empty → 'dispatch-text' (normal path).
+ *   - text empty + outbound was written since the previous event → 'noop'
+ *     (agent already replied via MCP).
+ *   - text empty + no outbound yet + no nudge yet → 'nudge' (push a system
+ *     prompt into the active query, give the model one more shot).
+ *   - text empty + no outbound yet + nudge already attempted → 'fallback'
+ *     (give up, write a user-visible "no reply produced" message so the
+ *     client's spinner stops).
+ */
+export function decideEmptyResultAction(args: {
+  text: string | undefined;
+  outboundWrittenSincePrevious: boolean;
+  alreadyNudged: boolean;
+}): EmptyResultAction {
+  if (args.text && args.text.trim().length > 0) return 'dispatch-text';
+  if (args.outboundWrittenSincePrevious) return 'noop';
+  if (!args.alreadyNudged) return 'nudge';
+  return 'fallback';
+}
+
 /** Read autoEscalate from container.json. Returns undefined if unset or config failed to load. */
 function tryGetAutoEscalate(): { to: string; threshold?: number } | undefined {
   try {
@@ -321,7 +354,27 @@ interface QueryResult {
   continuation?: string;
 }
 
-async function processQuery(
+const EMPTY_RESULT_NUDGE_PROMPT =
+  '[system] Your previous turn returned no output and the user is still ' +
+  'waiting. Please respond now. If you have nothing useful to add, say so ' +
+  'briefly so the user knows the turn is done.';
+
+const EMPTY_RESULT_FALLBACK_TEXT =
+  'I produced no reply this turn. Please re-send if you were expecting one.';
+
+function writeEmptyResultFallback(routing: RoutingContext): void {
+  writeMessageOut({
+    id: generateId(),
+    in_reply_to: routing.inReplyTo,
+    kind: 'chat',
+    platform_id: routing.platformId,
+    channel_type: routing.channelType,
+    thread_id: routing.threadId,
+    content: JSON.stringify({ text: EMPTY_RESULT_FALLBACK_TEXT }),
+  });
+}
+
+export async function processQuery(
   query: AgentQuery,
   routing: RoutingContext,
   initialBatchIds: string[],
@@ -329,6 +382,8 @@ async function processQuery(
 ): Promise<QueryResult> {
   let queryContinuation: string | undefined;
   let done = false;
+  let alreadyNudged = false;
+  let outboundSeqBefore = getMaxOutboundSeq();
 
   // Concurrent polling: push follow-ups into the active query as they arrive.
   // We do NOT force-end the stream on silence — keeping the query open avoids
@@ -439,8 +494,23 @@ async function processQuery(
         // (send_message) mid-turn, or the message may not need a response
         // at all — either way the turn is finished.
         markCompleted(initialBatchIds);
-        if (event.text) {
-          dispatchResultText(event.text, routing);
+        const seqNow = getMaxOutboundSeq();
+        const action = decideEmptyResultAction({
+          text: event.text ?? undefined,
+          outboundWrittenSincePrevious: seqNow > outboundSeqBefore,
+          alreadyNudged,
+        });
+        if (action === 'dispatch-text') {
+          dispatchResultText(event.text!, routing);
+          alreadyNudged = false;
+        } else if (action === 'nudge') {
+          log('Empty result with no outbound — nudging the model once');
+          alreadyNudged = true;
+          query.push(EMPTY_RESULT_NUDGE_PROMPT);
+        } else if (action === 'fallback') {
+          log('Empty result again after nudge — writing user-visible fallback');
+          writeEmptyResultFallback(routing);
+          alreadyNudged = false;
         }
       } else if (event.type === 'compacted') {
         // The SDK auto-compacted the conversation. After compaction the
@@ -460,6 +530,12 @@ async function processQuery(
           );
         }
       }
+
+      // Refresh outbound-seq snapshot for the *next* iteration. The empty-
+      // result decider compares against this — any outbound written during
+      // (or by handling) this event should count as "since previous", not
+      // for the next pass.
+      outboundSeqBefore = getMaxOutboundSeq();
     }
   } finally {
     done = true;

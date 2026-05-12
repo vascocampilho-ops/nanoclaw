@@ -4,7 +4,9 @@ import { initTestSessionDb, closeSessionDb, getInboundDb, getOutboundDb } from '
 import { getPendingMessages, markCompleted } from './db/messages-in.js';
 import { getUndeliveredMessages } from './db/messages-out.js';
 import { formatMessages, extractRouting } from './formatter.js';
+import { decideEmptyResultAction, processQuery } from './poll-loop.js';
 import { MockProvider } from './providers/mock.js';
+import type { AgentProvider, AgentQuery, ProviderEvent, QueryInput } from './providers/types.js';
 
 beforeEach(() => {
   initTestSessionDb();
@@ -373,5 +375,242 @@ describe('end-to-end with mock provider', () => {
     expect(outMessages).toHaveLength(1);
     expect(JSON.parse(outMessages[0].content).text).toBe('The answer is 4');
     expect(outMessages[0].in_reply_to).toBe('m1');
+  });
+});
+
+describe('decideEmptyResultAction', () => {
+  it('dispatches the text when the model returned a non-empty result', () => {
+    expect(
+      decideEmptyResultAction({
+        text: 'hello',
+        outboundWrittenSincePrevious: false,
+        alreadyNudged: false,
+      }),
+    ).toBe('dispatch-text');
+  });
+
+  it('no-ops when the result is empty but the agent already sent outbound via MCP', () => {
+    expect(
+      decideEmptyResultAction({
+        text: '',
+        outboundWrittenSincePrevious: true,
+        alreadyNudged: false,
+      }),
+    ).toBe('noop');
+  });
+
+  it('no-ops when the result is undefined but outbound was already written', () => {
+    expect(
+      decideEmptyResultAction({
+        text: undefined,
+        outboundWrittenSincePrevious: true,
+        alreadyNudged: false,
+      }),
+    ).toBe('noop');
+  });
+
+  it('nudges once on the first empty result with no outbound', () => {
+    expect(
+      decideEmptyResultAction({
+        text: '',
+        outboundWrittenSincePrevious: false,
+        alreadyNudged: false,
+      }),
+    ).toBe('nudge');
+  });
+
+  it('falls back when a nudge already ran and the next result is also empty', () => {
+    expect(
+      decideEmptyResultAction({
+        text: '',
+        outboundWrittenSincePrevious: false,
+        alreadyNudged: true,
+      }),
+    ).toBe('fallback');
+  });
+
+  it('treats whitespace-only text as empty', () => {
+    expect(
+      decideEmptyResultAction({
+        text: '   \n\t  ',
+        outboundWrittenSincePrevious: false,
+        alreadyNudged: false,
+      }),
+    ).toBe('nudge');
+  });
+});
+
+/**
+ * Scripted provider: emits a queued sequence of events. The test drives
+ * `next()` (yielding the next event from the script) by waiting for a
+ * `push()` whenever it hits a 'pause' marker — this lets the test assert
+ * that a push happened before continuing.
+ */
+class ScriptedProvider implements AgentProvider {
+  readonly supportsNativeSlashCommands = false;
+  readonly pushed: string[] = [];
+
+  constructor(private script: Array<ProviderEvent | 'pause-for-push'>) {}
+
+  isSessionInvalid(): boolean {
+    return false;
+  }
+
+  query(_input: QueryInput): AgentQuery {
+    const script = [...this.script];
+    const pushed = this.pushed;
+    let waiting: (() => void) | null = null;
+    let pendingReleases = 0;
+    let aborted = false;
+
+    const events: AsyncIterable<ProviderEvent> = {
+      async *[Symbol.asyncIterator]() {
+        while (script.length > 0 && !aborted) {
+          const next = script.shift()!;
+          if (next === 'pause-for-push') {
+            if (pendingReleases > 0) {
+              pendingReleases--;
+              continue;
+            }
+            await new Promise<void>((resolve) => {
+              waiting = resolve;
+            });
+            waiting = null;
+            continue;
+          }
+          yield next;
+        }
+      },
+    };
+
+    return {
+      push(message: string) {
+        pushed.push(message);
+        if (waiting) {
+          waiting();
+        } else {
+          pendingReleases++;
+        }
+      },
+      end() {
+        aborted = true;
+        waiting?.();
+      },
+      events,
+      abort() {
+        aborted = true;
+        waiting?.();
+      },
+    };
+  }
+}
+
+describe('processQuery — empty result handling', () => {
+  it('nudges once then writes a fallback when both results are empty and no MCP send happened', async () => {
+    // Seed an inbound chat so routing has real platform/channel values.
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, kind, timestamp, status, platform_id, channel_type, content)
+         VALUES (?, 'chat', datetime('now'), 'pending', 'plat-1', 'cli', ?)`,
+      )
+      .run('in-1', JSON.stringify({ sender: 'User', text: 'Hi' }));
+
+    const messages = getPendingMessages();
+    const routing = extractRouting(messages);
+    expect(routing.platformId).toBe('plat-1');
+
+    const provider = new ScriptedProvider([
+      { type: 'init', continuation: 'sess-test' },
+      { type: 'result', text: '' },
+      'pause-for-push',
+      { type: 'result', text: '' },
+    ]);
+    const query = provider.query({ prompt: 'whatever', cwd: '/tmp' });
+
+    await processQuery(query, routing, ['in-1'], 'mock');
+
+    // Exactly one nudge was pushed.
+    expect(provider.pushed).toHaveLength(1);
+    expect(provider.pushed[0].toLowerCase()).toContain('no output');
+
+    // A user-visible fallback was written to outbound.
+    const outMessages = getUndeliveredMessages();
+    expect(outMessages).toHaveLength(1);
+    const fallbackText = JSON.parse(outMessages[0].content).text as string;
+    expect(fallbackText.toLowerCase()).toContain('no reply');
+    expect(outMessages[0].platform_id).toBe('plat-1');
+    expect(outMessages[0].channel_type).toBe('cli');
+  });
+
+  it('does not nudge or fall back when the agent already sent outbound via MCP', async () => {
+    getInboundDb()
+      .prepare(
+        `INSERT INTO messages_in (id, kind, timestamp, status, platform_id, channel_type, content)
+         VALUES (?, 'chat', datetime('now'), 'pending', 'plat-1', 'cli', ?)`,
+      )
+      .run('in-1', JSON.stringify({ sender: 'User', text: 'Hi' }));
+
+    // Pre-write an outbound to simulate an MCP send_message happening before
+    // the empty result fires.
+    const { writeMessageOut } = await import('./db/messages-out.js');
+    writeMessageOut({
+      id: 'pre-mcp',
+      kind: 'chat',
+      platform_id: 'plat-1',
+      channel_type: 'cli',
+      content: JSON.stringify({ text: 'mcp send' }),
+    });
+
+    const messages = getPendingMessages();
+    const routing = extractRouting(messages);
+
+    // After 'init' the provider will yield activity (so the loop snapshot
+    // can update), then the empty result. The MCP send was already written
+    // before this batch started — so outboundWrittenSincePrevious is false
+    // at result time and the decider would normally 'nudge'. The test
+    // proves it: we add an activity-then-MCP-write sequence to verify the
+    // "send happened during the turn" path.
+    const provider = new ScriptedProvider([
+      { type: 'init', continuation: 'sess-test' },
+      { type: 'activity' },
+      // Simulate the agent calling send_message mid-turn by writing
+      // outbound during the event stream. We can't inject a side-effect
+      // event, so do it via a second activity that the test handler
+      // observes — but ScriptedProvider doesn't expose pre-event hooks.
+      // Instead, write outbound right before result via a tiny pause hook.
+      'pause-for-push',
+      { type: 'result', text: '' },
+    ]);
+    const query = provider.query({ prompt: 'x', cwd: '/tmp' });
+
+    // Inject the MCP-style outbound write right when the pause hits, then
+    // push '' to release the pause. ScriptedProvider treats push as the
+    // pause-release signal.
+    void (async () => {
+      // Wait long enough for the loop to consume init + activity and reach
+      // the pause. 50ms is generous on bun.
+      await new Promise((r) => setTimeout(r, 50));
+      writeMessageOut({
+        id: 'mid-mcp',
+        kind: 'chat',
+        platform_id: 'plat-1',
+        channel_type: 'cli',
+        content: JSON.stringify({ text: 'mid-turn mcp send' }),
+      });
+      query.push('release');
+    })();
+
+    await processQuery(query, routing, ['in-1'], 'mock');
+
+    // No nudge: outbound was written between init and result.
+    // The push above was the test's pause-release signal, not a nudge.
+    expect(provider.pushed).toEqual(['release']);
+
+    // Outbound contains only the pre-MCP and mid-MCP writes — no fallback.
+    const outMessages = getUndeliveredMessages();
+    const fallbacks = outMessages.filter((m) =>
+      (JSON.parse(m.content).text as string).toLowerCase().includes('no reply'),
+    );
+    expect(fallbacks).toHaveLength(0);
   });
 });

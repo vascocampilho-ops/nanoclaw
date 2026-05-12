@@ -77,6 +77,19 @@ export function writeMessageOut(msg: WriteMessageOut): number {
 }
 
 /**
+ * Current max outbound seq. Used by the poll loop to detect whether any
+ * outbound was written between two points in time — e.g. did the agent
+ * call `send_message` (MCP) between the last event and a `result` event?
+ * Returns 0 when the table is empty.
+ */
+export function getMaxOutboundSeq(): number {
+  const row = getOutboundDb()
+    .prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM messages_out')
+    .get() as { m: number };
+  return row.m;
+}
+
+/**
  * Look up a message's platform ID by seq number.
  * Searches both inbound and outbound DBs since seq spans both.
  *
