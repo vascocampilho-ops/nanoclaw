@@ -384,6 +384,7 @@ export async function processQuery(
   let done = false;
   let alreadyNudged = false;
   let outboundSeqBefore = getMaxOutboundSeq();
+  let unwrappedNudged = false;
 
   // Concurrent polling: push follow-ups into the active query as they arrive.
   // We do NOT force-end the stream on silence — keeping the query open avoids
@@ -457,6 +458,7 @@ export async function processQuery(
         const keptIds = keep.map((m) => m.id);
         const prompt = formatMessages(keep);
         log(`Pushing ${keep.length} follow-up message(s) into active query`);
+        unwrappedNudged = false;
         query.push(prompt);
         markCompleted(keptIds);
       } catch (err) {
@@ -501,8 +503,21 @@ export async function processQuery(
           alreadyNudged,
         });
         if (action === 'dispatch-text') {
-          dispatchResultText(event.text!, routing);
-          alreadyNudged = false;
+          const { hasUnwrapped } = dispatchResultText(event.text!, routing);
+          if (hasUnwrapped && !unwrappedNudged) {
+            unwrappedNudged = true;
+            const destinations = getAllDestinations();
+            const names = destinations.map((d) => d.name).join(', ');
+            query.push(
+              `<system>Your response was not delivered — it was not wrapped in <message to="name">...</message> blocks. ` +
+                `All output must be wrapped: use <message to="name"> for content to send, or <internal> for scratchpad. ` +
+                `Your destinations: ${names}. ` +
+                `Please re-send your response with the correct wrapping.</system>`,
+            );
+          } else {
+            alreadyNudged = false;
+            unwrappedNudged = false;
+          }
         } else if (action === 'nudge') {
           log('Empty result with no outbound — nudging the model once');
           alreadyNudged = true;
@@ -561,9 +576,6 @@ function handleEvent(event: ProviderEvent, _routing: RoutingContext): void {
     case 'progress':
       log(`Progress: ${event.message}`);
       break;
-    case 'compacted':
-      log(`Compacted: ${event.text}`);
-      break;
   }
 }
 
@@ -581,7 +593,7 @@ function handleEvent(event: ProviderEvent, _routing: RoutingContext): void {
  * For multi-destination groups, the agent must wrap output in
  * <message to="name">...</message> blocks; bare text is scratchpad only.
  */
-function dispatchResultText(text: string, routing: RoutingContext): void {
+function dispatchResultText(text: string, routing: RoutingContext): { sent: number; hasUnwrapped: boolean } {
   const MESSAGE_RE = /<message\s+to="([^"]+)"\s*>([\s\S]*?)<\/message>/g;
 
   let match: RegExpExecArray | null;
@@ -623,12 +635,12 @@ function dispatchResultText(text: string, routing: RoutingContext): void {
         thread_id: routing.threadId,
         content: JSON.stringify({ text: scratchpad }),
       });
-      return;
+      return { sent: 1, hasUnwrapped: false };
     }
     const all = getAllDestinations();
     if (all.length === 1) {
       sendToDestination(all[0], scratchpad, routing);
-      return;
+      return { sent: 1, hasUnwrapped: false };
     }
   }
 
@@ -636,9 +648,11 @@ function dispatchResultText(text: string, routing: RoutingContext): void {
     log(`[scratchpad] ${scratchpad.slice(0, 500)}${scratchpad.length > 500 ? '…' : ''}`);
   }
 
-  if (sent === 0 && text.trim()) {
+  const hasUnwrapped = sent === 0 && !!scratchpad;
+  if (hasUnwrapped) {
     log(`WARNING: agent output had no <message to="..."> blocks — nothing was sent`);
   }
+  return { sent, hasUnwrapped };
 }
 
 function sendToDestination(dest: DestinationEntry, body: string, routing: RoutingContext): void {
