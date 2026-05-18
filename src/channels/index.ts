@@ -10,3 +10,4 @@ import './cli.js';
 import './telegram.js';
 import './resend.js';
 import './discord.js';
+import './emacs.js';
